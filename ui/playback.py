@@ -30,6 +30,7 @@ from audio.fixes import apply_fixes
 
 from .session import Track
 
+DEFAULT_VOLUME = 1.0     # full scale: the files are heard at their real level
 FADE_S = 0.02            # A/B crossfade length
 BUFFER_S = 0.05          # audio buffered ahead of the speakers (sets the A/B switch latency)
 FRAME_BYTES = 8          # stereo float32
@@ -72,7 +73,7 @@ class _MixSource(QIODevice):
         self.fade_step = 1.0
         self.gain_original = 1.0
         self.gain_mastered = 1.0
-        self.volume = 0.8
+        self.volume = DEFAULT_VOLUME
         self.open(QIODevice.OpenModeFlag.ReadOnly)
 
     def isSequential(self) -> bool:
@@ -179,7 +180,7 @@ class PlaybackEngine(QObject):
         self.version = "original"
         self.level_match = False       # off at first, so the whole change is heard
         self.matched_difference_db: float | None = None
-        self.volume = 0.8
+        self.volume = DEFAULT_VOLUME
         self._paths: dict[str, str | None] = {"original": None, "mastered": None}
         self._offset_s = 0.0
 

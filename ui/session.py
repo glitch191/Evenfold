@@ -306,7 +306,8 @@ class Session(QObject):
     def suggestions(self, track: Track) -> list[Suggestion]:
         if track.analysis is None:
             return []
-        found = suggest_fixes(track.analysis, self.settings.style)
+        found = suggest_fixes(track.analysis, self.settings.style, self.settings.target_lufs,
+                              self.settings.ceiling_dbtp)
         reference = self.reference_track() if self.settings.eq_match else None
         if reference is not None and reference is not track:
             found = [s for s in found if s.kind != TONE]     # tone matching already takes care of it

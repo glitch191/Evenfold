@@ -12,20 +12,29 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from audio.analysis import SourceFormat, analyze_audio, band_signal, spectrum_profile
+from audio.analysis import SourceFormat, analyze_audio, band_signal, integrated_loudness, spectrum_profile
 from audio.batch import TrackJob, run_batch
 from audio.fixes import (
+    FIX_ORDER,
+    GLUE,
+    GLUE_MAX_CUT_DB,
     HARSH_MAX_CUT_DB,
     HARSHNESS,
     LOW_END,
     TONE,
     TONE_MAX_GAIN_DB,
+    WARMTH,
+    WIDTH,
+    WIDTH_MAX_GAIN_DB,
     apply_fixes,
     clean_low_end,
+    glue,
     mix_warnings,
     soften_harshness,
     suggest_fixes,
     tone_bands,
+    warm,
+    widen,
 )
 from audio.processing import MasteringSettings
 
@@ -106,8 +115,79 @@ def test_warnings_for_phase_and_balance():
 def test_every_layout_and_rate_is_accepted(channels, samplerate):
     x = np.random.default_rng(1).standard_normal((2 * samplerate, channels)) * 0.1
     analyze_audio(x, SourceFormat("x.wav", samplerate, channels, x.shape[0], "FLOAT", "WAV"))
-    y, _ = apply_fixes(x, samplerate, (LOW_END, HARSHNESS, TONE))
+    y, _ = apply_fixes(x, samplerate, FIX_ORDER)
     assert y.shape == x.shape and np.isfinite(y).all()
+
+
+def _stereo(side_db: float) -> np.ndarray:
+    """_mix with a side signal, side_db below the mid, in the mids and highs."""
+    mid = _mix(-30)
+    side = band_signal(np.random.default_rng(5).standard_normal((mid.shape[0], 1)), SR, 300, 10000)[:, 0]
+    wanted = _rms_db(band_signal(mid[:, :1], SR, 300, 10000)) + side_db
+    side *= 10 ** ((wanted - _rms_db(side)) / 20)
+    return mid + np.stack([side, -side], axis=1)
+
+
+def _drums() -> np.ndarray:
+    """Steady music with a short, loud hit every half second."""
+    x = _mix(-34) * 0.5
+    t = np.arange(int(0.05 * SR)) / SR
+    hit = 0.7 * np.sin(2 * np.pi * 400 * t) * np.exp(-t / 0.015)
+    for start in range(0, x.shape[0] - hit.size, SR // 2):
+        x[start: start + hit.size] += hit[:, None]
+    return x
+
+
+def test_width_is_suggested_only_for_narrow_stereo():
+    assert WIDTH in _kinds(_stereo(-16))
+    assert WIDTH not in _kinds(_stereo(-3))
+    assert WIDTH not in _kinds(_mix(-30))                    # mono: nothing to widen
+    inverted = _stereo(-16) * np.array([1.0, -1.0])
+    assert WIDTH not in _kinds(inverted)
+
+
+def test_widening_keeps_the_mono_sum_and_the_bass():
+    x = _stereo(-16)
+    y, largest = widen(x, SR)
+    assert 1.0 < largest <= WIDTH_MAX_GAIN_DB
+    np.testing.assert_allclose(y.sum(axis=1), x.sum(axis=1), atol=1e-12)
+    side_before, side_after = (v[:, :1] - v[:, 1:] for v in (x, y))
+    assert 1.0 < _rms_db(side_after) - _rms_db(side_before) < WIDTH_MAX_GAIN_DB + 0.5
+    bass = band_signal(y - x, SR, 30, 120)
+    assert _rms_db(bass) < _rms_db(band_signal(x, SR, 30, 120)) - 50
+    mono = _mix(-30)
+    assert widen(mono, SR)[0] is mono
+
+
+def test_glue_depends_on_the_loudness_target():
+    analysis = _analyze(_drums())
+    m = analysis.measurements
+    needs_none = m.lufs - m.true_peak_db - 1.0               # the peaks land exactly on the ceiling
+    assert GLUE not in [s.kind for s in suggest_fixes(analysis, target_lufs=needs_none)]
+    assert GLUE in [s.kind for s in suggest_fixes(analysis, target_lufs=needs_none + 6)]
+
+
+def test_glue_is_bounded_and_keeps_the_stereo_image():
+    x = _drums() * np.array([1.0, 0.5])
+    y, deepest = glue(x, SR)
+    assert 0.5 < deepest <= GLUE_MAX_CUT_DB + 1e-9
+    np.testing.assert_allclose(y[:, 1], y[:, 0] * 0.5, atol=1e-12)
+    gain = y[:, 0] / np.where(np.abs(x[:, 0]) > 1e-4, x[:, 0], np.nan)
+    assert np.nanmax(gain) <= 1 + 1e-9 and np.nanmin(gain) >= 10 ** (-GLUE_MAX_CUT_DB / 20) - 1e-9
+    np.testing.assert_allclose(glue(x * 0.1, SR)[0], y * 0.1, atol=1e-9)       # same effect at any level
+
+
+def test_warmth_is_subtle_and_rounds_the_peaks():
+    x = _drums()
+    assert WARMTH in _kinds(x)
+    assert WARMTH not in _kinds(np.tanh(x * 20) * 0.3)
+    y = warm(x, SR)
+    assert np.abs(y).max() < np.abs(x).max()
+    assert _rms_db(y - x) < _rms_db(x) - 15
+    music = _mix(-30)                # the highs must not come out brighter
+    before, after = (_rms_db(band_signal(v, SR, 5000, 9000)) - integrated_loudness(v, SR)
+                     for v in (music, warm(music, SR)))
+    assert abs(after - before) < 0.5
 
 
 def test_silent_and_very_short_files_get_no_suggestion():
@@ -127,8 +207,8 @@ def test_fixes_are_opt_in_and_reproducible(tmp_path: Path):
         return result, hashlib.sha256(Path(result.output_path).read_bytes()).hexdigest()
 
     plain, plain_hash = master("plain", ())
-    first, first_hash = master("a", (HARSHNESS, TONE))
-    _, second_hash = master("b", (TONE, HARSHNESS))
+    first, first_hash = master("a", FIX_ORDER)
+    _, second_hash = master("b", FIX_ORDER[::-1])
     assert plain.fixes == () and first.fixes
     assert first_hash == second_hash != plain_hash
     assert all(line in first.description.details for line in first.fixes)
