@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QByteArray, QSettings
 
+from audio.fixes import DEFAULT_STYLE, STYLES
 from audio.processing import DEFAULT_TARGET_LUFS, OUTPUT_SUBTYPE_CHOICES, TARGET_LUFS_RANGE
 
 from .theme import APP_NAME, ORG_NAME
@@ -108,6 +109,15 @@ class AppSettings:
     @output_subtype_override.setter
     def output_subtype_override(self, value: str | None) -> None:
         self._q.setValue("mastering/outputSubtype", value or "")
+
+    @property
+    def music_style(self) -> str:
+        value = self._get("mastering/style", DEFAULT_STYLE, str)
+        return value if value in STYLES else DEFAULT_STYLE
+
+    @music_style.setter
+    def music_style(self, value: str) -> None:
+        self._q.setValue("mastering/style", value)
 
     @property
     def last_folder(self) -> str:

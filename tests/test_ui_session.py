@@ -275,3 +275,63 @@ def test_mouse_wheel_scrolls_the_side_column_without_changing_settings(env):
     assert bar.value() > start              # the wheel scrolled the column instead
     panel.set_expanded(False)
     window.set_mode("simple", save=False)
+
+
+def test_suggested_fix_is_opt_in_and_can_be_auditioned(env):
+    from audio.fixes import HARSHNESS, LOW_END, Suggestion
+
+    app, window, _root = env
+    s, engine = window.session, window.engine
+    track = s.tracks[0]
+    s.select(track.uid)
+    found = [Suggestion(LOW_END, "Low", "p", "a", 1.0), Suggestion(HARSHNESS, "High", "p", "a", 1.0)]
+    s.suggestions = lambda t: found if t is track else []       # independent of the synthetic mix
+    try:
+        s.trackChanged.emit(track.uid)
+        s.start(dry_run=False)
+        _wait(app, lambda: not s.busy)
+        assert track.result.fixes == ()                         # undecided: nothing is applied
+        assert s.pending_suggestions() == 2
+        _wait(app, lambda: engine.ready and engine.has_mastered())
+
+        engine.set_version("original")
+        mastered, offset = engine._source.mastered, engine._offset_s
+        card = window.simple.suggestions
+        assert [b.suggestion.kind for b in card.boxes] == [LOW_END, HARSHNESS]
+        card.boxes[0].listen.click()
+        _wait(app, lambda: engine.audition_ready)
+        assert engine.version == "mastered" and engine._source.mastered is not mastered
+        assert not card.boxes[0].compare.isHidden() and card.boxes[1].compare.isHidden()
+        card.boxes[0].listen.click()
+        assert engine.audition is None and not engine.playing
+        assert engine._source.mastered is mastered and engine._offset_s == offset and engine.version == "original"
+
+        card.boxes[0].listen.click()                            # selecting another track ends the audition
+        _wait(app, lambda: engine.audition_ready)
+        s.select(s.tracks[1].uid)
+        assert engine.audition is None and engine.version == "original"
+        s.select(track.uid)
+
+        s.choose_fix(track.uid, LOW_END, "accepted")
+        s.choose_fix(track.uid, HARSHNESS, "ignored")
+        assert s.results_stale and s.pending_suggestions() == 0
+        s.start(dry_run=True)
+        _wait(app, lambda: not s.busy)
+        assert len(track.result.fixes) == 1 and "Low end" in track.result.fixes[0]
+        assert not s.results_stale
+        s.choose_fix(track.uid, LOW_END, None)
+        assert s.results_stale
+    finally:
+        del s.suggestions
+        track.fix_choices.clear()
+        s.trackChanged.emit(track.uid)
+
+
+def test_music_style_is_remembered(env):
+    _app, window, _root = env
+    s = window.session
+    before = s.settings.style
+    s.set_style("electronic")
+    assert s.app_settings.music_style == "electronic"
+    assert window.advanced.suggestions.style_choice.currentData() == "electronic"
+    s.set_style(before)

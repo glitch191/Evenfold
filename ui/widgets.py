@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from audio.analysis import FLOOR_DB, SUBTYPES, format_duration
+from audio.fixes import STYLES, Suggestion
 from audio.processing import (
     CEILING_RANGE,
     DEFAULT_TARGET_LUFS,
@@ -281,6 +282,9 @@ class SegmentedControl(QFrame):
     def set_current(self, key: str) -> None:
         if key in self._buttons:
             self._buttons[key].setChecked(True)
+
+    def set_text(self, key: str, text: str) -> None:
+        self._buttons[key].setText(text)
 
     def current(self) -> str:
         return next((k for k, b in self._buttons.items() if b.isChecked()), "")
@@ -946,9 +950,12 @@ class MasterPanel(Card):
         elif s.analyzing:
             self.explain.setText("Analyzing your files…")
         else:
+            pending = s.pending_suggestions()
+            noun = "suggestion" if pending == 1 else "suggestions"
             self.explain.setText(
                 f"Matches every song to {standard} ({target:g} LUFS) and keeps peaks safe "
-                f"({s.settings.ceiling_dbtp:g} dBTP).")
+                f"({s.settings.ceiling_dbtp:g} dBTP)."
+                + (f" {pending} {noun} to review below, track by track." if pending else ""))
         self.explain.setVisible(not busy)
         show_outcome = bool(s.last_summary) and not busy and s.last_run_dry is not None and bool(s.tracks)
         if show_outcome:
@@ -967,6 +974,138 @@ class MasterPanel(Card):
     def _on_finished(self, _dry_run: bool, _cancelled: bool, _summary: str) -> None:
         self.progress.setValue(0)
         self.refresh()
+
+
+class SuggestionBox(QFrame):
+    """One suggested fix: what is wrong, what accepting it does, and the choice."""
+
+    def __init__(self, session: Session, engine: PlaybackEngine, uid: int, suggestion: Suggestion,
+                 choice: str | None) -> None:
+        super().__init__()
+        self.setObjectName("Suggestion")
+        self.setProperty("choice", choice or "open")
+        self.session, self.engine = session, engine
+        self.uid, self.suggestion = uid, suggestion
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
+        head = QHBoxLayout()
+        head.addWidget(label(suggestion.title, name="SuggestionTitle"), 1)
+        if choice:
+            head.addWidget(Chip("Will be applied", "after") if choice == "accepted" else Chip("Ignored"))
+        layout.addLayout(head)
+        if choice != "ignored":
+            layout.addWidget(label(suggestion.problem, wrap=True, name="NoticeText"))
+            layout.addWidget(label(suggestion.action, "faint", wrap=True))
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.listen = button("Listen", "ghost", "ph.headphones", "fix_listen")
+        self.listen.clicked.connect(self._toggle_audition)
+        self.listen.setVisible(choice != "ignored")
+        row.addWidget(self.listen)
+        row.addStretch(1)
+        if choice:
+            undo = button("Undo", "ghost", tip_key="fix_undo")
+            undo.clicked.connect(lambda: self._choose(None))
+            row.addWidget(undo)
+        else:
+            ignore = button("Ignore", "ghost", tip_key="fix_ignore")
+            ignore.clicked.connect(lambda: self._choose("ignored"))
+            apply = button("Apply", tip_key="fix_apply")
+            apply.clicked.connect(lambda: self._choose("accepted"))
+            row.addWidget(ignore)
+            row.addWidget(apply)
+        layout.addLayout(row)
+        self.compare = SegmentedControl([("original", "Without fix"), ("mastered", "With fix")], "fix_compare")
+        self.compare.changed.connect(engine.set_version)
+        layout.addWidget(self.compare, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.sync()
+
+    def _choose(self, choice: str | None) -> None:
+        self.engine.stop_audition()
+        self.session.choose_fix(self.uid, self.suggestion.kind, choice)
+
+    def _active(self) -> bool:
+        a = self.engine.audition
+        return a is not None and (a.uid, a.kind) == (self.uid, self.suggestion.kind)
+
+    def _toggle_audition(self) -> None:
+        if self._active():
+            self.engine.stop_audition()
+        else:
+            self.engine.start_audition(self.suggestion.kind, self.session.settings.style, self.suggestion.listen_at_s)
+
+    def sync(self) -> None:
+        active = self._active()
+        playable = self.engine.ready and self.engine.track is not None and self.engine.track.uid == self.uid
+        self.listen.setEnabled(active or playable)
+        self.listen.setText("Listen" if not active else "Stop" if self.engine.audition_ready else "Preparing…")
+        self.listen.setIcon(theme.icon("ph.stop-fill" if active else "ph.headphones", "text_muted", active="text"))
+        self.compare.setVisible(active and self.engine.audition_ready)
+        self.compare.set_current(self.engine.version)
+
+
+class SuggestionsCard(Card):
+    """Suggested fixes for the selected track. Nothing is applied unless the user accepts it."""
+
+    def __init__(self, session: Session, engine: PlaybackEngine) -> None:
+        super().__init__("Suggestions", "suggestions")
+        self.session, self.engine = session, engine
+        self._shown: tuple | None = None
+        self.boxes: list[SuggestionBox] = []
+        style_row = QHBoxLayout()
+        style_row.addWidget(label("Music style", "muted"))
+        self.style_choice = QComboBox()
+        for key, text in STYLES.items():
+            self.style_choice.addItem(text, key)
+        self.style_choice.setToolTip(tip("music_style"))
+        self.style_choice.activated.connect(self._on_style)
+        style_row.addWidget(self.style_choice, 1)
+        self.body.addLayout(style_row)
+        self.content = QVBoxLayout()
+        self.content.setSpacing(8)
+        self.body.addLayout(self.content)
+        for signal in (session.selectionChanged, session.trackChanged, session.settingsChanged,
+                       session.tracksChanged, session.busyChanged):
+            signal.connect(self.refresh)
+        engine.sourceChanged.connect(self._sync_boxes)
+        engine.auditionChanged.connect(self._sync_boxes)
+        self.refresh()
+
+    def _on_style(self, _index: int) -> None:
+        self.engine.stop_audition()
+        self.session.set_style(self.style_choice.currentData())
+
+    def _sync_boxes(self) -> None:
+        for box in self.boxes:
+            box.sync()
+
+    def refresh(self, *_args) -> None:
+        s = self.session
+        self.style_choice.setCurrentIndex(max(0, self.style_choice.findData(s.settings.style)))
+        self.setEnabled(not s.busy)
+        track = s.selected()
+        self.setVisible(track is not None and track.usable)
+        if track is None or not track.usable:
+            suggestions, warnings, choices = [], [], {}
+        else:
+            suggestions, warnings, choices = s.suggestions(track), s.mix_warnings(track), track.fix_choices
+        # Progress updates arrive many times per second: rebuild only when the content changes.
+        shown = (s.selected_uid, tuple(suggestions), tuple(warnings), tuple(sorted(choices.items())))
+        if shown == self._shown:
+            return
+        self._shown = shown
+        while self.content.count():
+            widget = self.content.takeAt(0).widget()
+            widget.hide()              # deleteLater only runs on the next event loop pass
+            widget.deleteLater()
+        self.boxes = [SuggestionBox(s, self.engine, s.selected_uid, x, choices.get(x.kind)) for x in suggestions]
+        for box in self.boxes:
+            self.content.addWidget(box)
+        if not suggestions:
+            self.content.addWidget(label("Nothing to fix in this track.", "faint", wrap=True))
+        for text in warnings:
+            self.content.addWidget(Notice(text, "warn"))
 
 
 class SummaryCard(Card):
@@ -1484,6 +1623,7 @@ class PlayerCard(Card):
         ready = self.engine.ready
         for w in (self.play, self.stop, self.position):
             w.setEnabled(ready)
+        self.ab.set_text("mastered", "With fix" if self.engine.audition_ready else "Mastered")
         self.ab.set_enabled_key("mastered", self.engine.has_mastered())
         self.ab.set_current(self.engine.version)
         self.ab.setToolTip(tip("ab_toggle" if self.engine.has_mastered() else "ab_unavailable"))
@@ -1493,7 +1633,7 @@ class PlayerCard(Card):
     def _update_hint(self) -> None:
         difference = self.engine.matched_difference_db
         key = None
-        if self.engine.level_match and difference is not None:
+        if self.engine.level_match and difference is not None and not self.engine.audition_ready:
             key = "level_match_identical" if difference < -40 else "level_match_subtle" if difference < -20 else None
         self.hint.setText(TIPS[key][1] if key else "")
         self.hint.setVisible(key is not None)

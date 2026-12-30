@@ -161,6 +161,28 @@ TIPS: dict[str, tuple[str, str]] = {
     ),
     "reset_settings": ("Reset to defaults", "Puts every mastering setting back to the recommended defaults."),
 
+    # --- Suggested fixes --------------------------------------------------------------
+    "suggestions": (
+        "Suggested fixes",
+        "After measuring a track, the app suggests small corrections that could make it sound more "
+        "polished. Nothing is applied unless you accept it, and your ears have the last word: use "
+        "Listen to hear each fix before you decide.",
+    ),
+    "music_style": (
+        "Music style",
+        "Each style has its own usual balance between bass, mids and highs. The tone suggestion "
+        "compares your track with the style chosen here. It's remembered for your next albums.",
+    ),
+    "fix_listen": (
+        "Listen",
+        "Plays the track with only this fix, starting where it's easy to hear. Both versions play at "
+        "equal volume, so you judge the sound and not the loudness. No file is saved.",
+    ),
+    "fix_compare": ("With or without the fix", "Switches instantly while the music keeps playing. Press A to switch without the mouse."),
+    "fix_apply": ("Apply", "Uses this fix the next time you master this track. Your original file isn't changed."),
+    "fix_ignore": ("Ignore", "Leaves this aspect of the track as it is."),
+    "fix_undo": ("Undo", "Goes back to undecided: the fix isn't applied unless you accept it."),
+
     # --- Views ---------------------------------------------------------------------
     "waveform": (
         "Waveform",
@@ -302,6 +324,7 @@ BASICS: list[tuple[str, list[str]]] = [
     ("True peak and the limiter", [TIPS["ceiling"][1], TIPS["limiter"][1]]),
     ("Clipping", [TIPS["clipping"][1]]),
     ("Tone matching", [TIPS["eq_match"][1], TIPS["eq_reference"][1]]),
+    ("Suggested fixes", [TIPS["suggestions"][1], TIPS["music_style"][1], TIPS["fix_listen"][1]]),
     ("Gaps between songs", [TIPS["even_spacing"][1], TIPS["gap"][1]]),
     ("Bit depth, sample rate and dithering", [
         "Bit depth sets how finely each sample's level is stored (16-bit for CD, 24-bit for studio "

@@ -18,6 +18,7 @@ from .widgets import (
     DropZone,
     LoudnessCard,
     MasterPanel,
+    SuggestionsCard,
     SummaryCard,
     TrackHeader,
     TrackList,
@@ -120,6 +121,8 @@ class SimpleView(QWidget):
         self.master = MasterPanel(session)
         self.master.openOutputRequested.connect(self.openOutputRequested)
         c.addWidget(self.master)
+        self.suggestions = SuggestionsCard(session, engine)
+        c.addWidget(self.suggestions)
         c.addWidget(SummaryCard(session))
         c.addStretch(1)
         scroll.setWidget(column)

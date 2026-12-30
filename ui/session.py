@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThreadPool, Signal
@@ -25,6 +25,7 @@ from audio.batch import (
     output_folders,
     plan_outputs,
 )
+from audio.fixes import TONE, Suggestion, album_outlier_warning, mix_warnings, suggest_fixes
 from audio.metadata import TrackMetadata, guess_from_filename, read_metadata
 from audio.processing import MasteringSettings
 from audio.summary import batch_summary
@@ -44,6 +45,7 @@ STATUS_LABELS = {
 # them after mastering makes the existing results outdated.
 _OUTPUT_FIELDS = ("target_lufs", "ceiling_dbtp", "eq_match", "eq_reference", "eq_strength",
                   "even_spacing", "gap_s", "output_subtype", "output_dir", "album", "album_artist")
+FIX_CHOICES = ("accepted", "ignored")
 
 
 def _natural_key(path: str) -> list:
@@ -68,6 +70,7 @@ class Track:
     progress: float = 0.0
     stage: str = ""
     error: str = ""
+    fix_choices: dict[str, str] = field(default_factory=dict)    # fix kind -> one of FIX_CHOICES
 
     @property
     def filename(self) -> str:
@@ -103,6 +106,7 @@ class Session(QObject):
         self.settings = MasteringSettings(
             target_lufs=app_settings.default_target_lufs,
             output_subtype=app_settings.output_subtype_override,
+            style=app_settings.music_style,
         )
         self.tracks: list[Track] = []
         self.selected_uid = -1
@@ -298,6 +302,55 @@ class Session(QObject):
         self.update_settings(**{k: getattr(defaults, k) for k in (
             "target_lufs", "ceiling_dbtp", "eq_match", "eq_strength", "even_spacing", "gap_s", "output_subtype")})
 
+    # ------------------------------------------------------------------ suggested fixes
+    def suggestions(self, track: Track) -> list[Suggestion]:
+        if track.analysis is None:
+            return []
+        found = suggest_fixes(track.analysis, self.settings.style)
+        reference = self.reference_track() if self.settings.eq_match else None
+        if reference is not None and reference is not track:
+            found = [s for s in found if s.kind != TONE]     # tone matching already takes care of it
+        return found
+
+    def accepted_fixes(self, track: Track) -> tuple[str, ...]:
+        return tuple(s.kind for s in self.suggestions(track) if track.fix_choices.get(s.kind) == "accepted")
+
+    def pending_suggestions(self) -> int:
+        """Suggestions of the whole album that were neither accepted nor ignored."""
+        return sum(1 for t in self.tracks for s in self.suggestions(t) if s.kind not in t.fix_choices)
+
+    def mix_warnings(self, track: Track) -> list[str]:
+        if track.analysis is None:
+            return []
+        warnings = mix_warnings(track.analysis)
+        outlier = album_outlier_warning(track.analysis, [t.analysis for t in self.tracks if t.analysis is not None])
+        return warnings + ([outlier] if outlier else [])
+
+    def choose_fix(self, uid: int, kind: str, choice: str | None) -> None:
+        """Accept or ignore a suggestion (None goes back to undecided)."""
+        track = self.track(uid)
+        if track is None or self.busy or track.fix_choices.get(kind) == choice:
+            return
+        before = self.accepted_fixes(track)
+        if choice in FIX_CHOICES:
+            track.fix_choices[kind] = choice
+        else:
+            track.fix_choices.pop(kind, None)
+        if self.accepted_fixes(track) != before and self.has_results:
+            self.results_stale = True
+        self.trackChanged.emit(uid)
+
+    def set_style(self, style: str) -> None:
+        """Remembered for the next albums: people tend to make one kind of music."""
+        if style == self.settings.style or self.busy:
+            return
+        before = [self.accepted_fixes(t) for t in self.tracks]
+        self.app_settings.music_style = style
+        self.settings.style = style
+        if any(before) and self.has_results:
+            self.results_stale = True
+        self.settingsChanged.emit()
+
     # ------------------------------------------------------------------ analysis
     def _start_analysis(self, track: Track) -> None:
         relay, uid, path = self._relay, track.uid, track.path
@@ -352,8 +405,8 @@ class Session(QObject):
     def _snapshot(self) -> tuple:
         """Everything that shapes the exported files, to tell whether results are still current."""
         settings = tuple(getattr(self.settings, name) for name in _OUTPUT_FIELDS)
-        tracks = tuple((t.uid, t.title, t.artist, t.track_number) for t in self.tracks)
-        return settings, tracks
+        tracks = tuple((t.uid, t.title, t.artist, t.track_number, self.accepted_fixes(t)) for t in self.tracks)
+        return settings, self.settings.style, tracks
 
     def start(self, dry_run: bool) -> bool:
         if not self.can_master:
@@ -362,7 +415,7 @@ class Session(QObject):
         usable = [t for t in self.tracks if t.usable]
         total = len(usable)
         jobs = [TrackJob(path=t.path, title=t.title, artist=t.artist, track_number=t.track_number,
-                         track_total=total, analysis=t.analysis) for t in usable]
+                         track_total=total, analysis=t.analysis, fixes=self.accepted_fixes(t)) for t in usable]
         settings = self.settings.copy()
         if settings.eq_match and self.reference_track() is None:
             settings.eq_match = False

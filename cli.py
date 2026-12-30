@@ -15,7 +15,8 @@ import sys
 import time
 from pathlib import Path
 
-from audio.analysis import FLOOR_DB, format_samplerate, SUBTYPES
+from audio.analysis import FLOOR_DB, SUBTYPES, analyze_file, format_samplerate
+from audio.fixes import DEFAULT_STYLE, STYLES, suggest_fixes
 from audio.batch import TrackJob, output_folders, run_batch
 from audio.metadata import guess_from_filename
 from audio.processing import MasteringSettings
@@ -41,6 +42,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="force one output bit depth for all files (dithered when reduced)")
     parser.add_argument("--no-spacing", action="store_true", help="leave silences at start/end untouched")
     parser.add_argument("--gap", type=float, default=2.0, help="seconds between tracks (default 2)")
+    parser.add_argument("--fix", action="store_true", help="apply every suggested fix")
+    parser.add_argument("--style", choices=sorted(STYLES), default=DEFAULT_STYLE,
+                        help="style the tone suggestion compares with")
     parser.add_argument("--workers", type=int, default=None, help="tracks processed in parallel")
     args = parser.parse_args(argv)
 
@@ -56,11 +60,15 @@ def main(argv: list[str] | None = None) -> int:
         target_lufs=args.target, ceiling_dbtp=args.ceiling, eq_match=bool(args.eq_ref),
         eq_reference=args.eq_ref, eq_strength=args.eq_strength, even_spacing=not args.no_spacing,
         gap_s=args.gap, output_subtype=BIT_DEPTHS[args.bit_depth], output_dir=args.out,
+        style=args.style,
     )
     jobs = []
     for i, path in enumerate(paths):
         number, title = guess_from_filename(path)
         jobs.append(TrackJob(path=path, title=title, track_number=number or i + 1, track_total=len(paths)))
+        if args.fix:
+            jobs[-1].analysis = analyze_file(path)
+            jobs[-1].fixes = tuple(s.kind for s in suggest_fixes(jobs[-1].analysis, args.style))
 
     started = time.perf_counter()
     results = run_batch(jobs, settings, dry_run=args.dry_run, workers=args.workers)

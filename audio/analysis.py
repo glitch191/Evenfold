@@ -14,7 +14,7 @@ from typing import Callable, Iterator
 import numpy as np
 import pyloudnorm as pyln
 import soundfile as sf
-from scipy.signal import resample_poly
+from scipy.signal import butter, resample_poly, sosfilt, sosfiltfilt
 
 ProgressFn = Callable[[float, str], None]
 CancelFn = Callable[[], bool]
@@ -52,6 +52,17 @@ TONE_BANDS: tuple[tuple[float, float], ...] = (
     (2000.0, 6000.0),
     (6000.0, 16000.0),
 )
+
+# Highs that can sound harsh: (low Hz, high Hz, threshold in dB relative to the level of the mids).
+HARSH_BANDS: tuple[tuple[float, float, float], ...] = (
+    (2000.0, 4500.0, -2.0),
+    (4500.0, 10000.0, -1.5),
+)
+HARSH_FRAME_S = 0.005
+_HARSH_MOMENT_S = 8.0
+_MID_BAND = (200.0, 2000.0)
+_BASS_BAND = (30.0, 120.0)
+_SUBSONIC_HZ = 20.0
 
 
 class UnsupportedFileError(Exception):
@@ -410,6 +421,83 @@ def spectrum_profile(audio: np.ndarray, samplerate: int) -> SpectrumProfile:
 
 
 # ---------------------------------------------------------------------------
+# Mix check
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MixProfile:
+    """Measurements behind the suggested fixes and the warnings about the mix."""
+
+    harsh_excess_db: float     # how far the loudest 10 % of the harshest band exceeds its threshold
+    harsh_band: int            # index in HARSH_BANDS
+    harsh_at_s: float          # start of the harshest passage
+    subsonic_db: float         # level below 20 Hz relative to the bass
+    bass_width_db: float       # side level relative to mid level in the bass (FLOOR_DB if not stereo)
+    dc_offset: float
+    correlation: float         # left/right correlation, 1 = mono, below 0 = cancels in mono
+    balance_db: float          # left minus right
+
+
+def band_signal(audio: np.ndarray, samplerate: int, lo: float, hi: float) -> np.ndarray:
+    """The part of the audio between `lo` and `hi`, without phase shift."""
+    return sosfiltfilt(butter(2, (lo, hi), "band", fs=samplerate, output="sos"), audio, axis=0)
+
+
+def frame_level_db(audio: np.ndarray, frame: int) -> np.ndarray:
+    """RMS level (all channels together) of consecutive blocks of `frame` samples, in dB."""
+    count = audio.shape[0] // frame
+    power = np.square(audio[:count * frame]).reshape(count, -1).mean(axis=1)
+    return 10.0 * np.log10(power + 1e-12)
+
+
+def mid_level_db(audio: np.ndarray, samplerate: int) -> float:
+    """Typical level of the mids, ignoring passages far quieter than the rest (nan if too short)."""
+    levels = frame_level_db(_causal_band(audio, samplerate, _MID_BAND, "band"), max(1, samplerate // 100))
+    if levels.size == 0:
+        return float("nan")
+    power = 10.0 ** (levels / 10.0)
+    return 10.0 * math.log10(float(power[power >= power.mean() / 10.0].mean()))
+
+
+def _causal_band(audio: np.ndarray, samplerate: int, edges, kind: str) -> np.ndarray:
+    return sosfilt(butter(4, edges, kind, fs=samplerate, output="sos"), audio, axis=0)
+
+
+def _ratio_db(a: float, b: float) -> float:
+    return max(FLOOR_DB, 10.0 * math.log10((a + 1e-20) / (b + 1e-20)))
+
+
+def mix_profile(audio: np.ndarray, samplerate: int) -> MixProfile:
+    mid = mid_level_db(audio, samplerate)
+    frame = max(1, int(round(HARSH_FRAME_S * samplerate)))
+    excess, band_index, at_s = FLOOR_DB, 0, 0.0
+    for i, (lo, hi, threshold) in enumerate(HARSH_BANDS):
+        if hi >= samplerate * 0.45 or not mid > FLOOR_DB:
+            continue
+        over = frame_level_db(band_signal(audio, samplerate, lo, hi), frame) - mid - threshold
+        value = float(np.percentile(over, 90))
+        if value > excess:
+            window = min(over.size, int(_HARSH_MOMENT_S / HARSH_FRAME_S))
+            total = np.concatenate(([0.0], np.cumsum(np.maximum(over, 0.0))))
+            excess, band_index = value, i
+            at_s = float(np.argmax(total[window:] - total[:-window])) * frame / samplerate
+
+    bass = _causal_band(audio, samplerate, _BASS_BAND, "band")
+    rumble = _causal_band(audio, samplerate, _SUBSONIC_HZ, "low")
+    subsonic = _ratio_db(float(np.square(rumble - rumble.mean(axis=0)).mean()), float(np.square(bass).mean()))
+    width, correlation, balance = FLOOR_DB, 1.0, 0.0
+    if audio.shape[1] == 2:
+        side, mid_sum = bass[:, 0] - bass[:, 1], bass[:, 0] + bass[:, 1]
+        width = _ratio_db(float(side @ side), float(mid_sum @ mid_sum))
+        ll, rr, lr = (float(audio[:, a] @ audio[:, b]) for a, b in ((0, 0), (1, 1), (0, 1)))
+        balance = _ratio_db(ll, rr)
+        if ll > 0 and rr > 0:
+            correlation = lr / math.sqrt(ll * rr)
+    return MixProfile(excess, band_index, at_s, subsonic, width,
+                      float(np.max(np.abs(audio.mean(axis=0)))), correlation, balance)
+
+
+# ---------------------------------------------------------------------------
 # Complete analysis
 # ---------------------------------------------------------------------------
 
@@ -438,6 +526,7 @@ class TrackAnalysis:
     overview: WaveformOverview
     spectrum: SpectrumProfile
     momentary: np.ndarray
+    mix: MixProfile | None = None
 
 
 def analyze_audio(audio: np.ndarray, fmt: SourceFormat, progress: ProgressFn | None = None) -> TrackAnalysis:
@@ -454,10 +543,12 @@ def analyze_audio(audio: np.ndarray, fmt: SourceFormat, progress: ProgressFn | N
     overview = waveform_overview(audio, sr)
     step(0.7, "Analyzing tone")
     spectrum = spectrum_profile(audio, sr)
-    step(0.85, "Measuring loudness over time")
+    step(0.8, "Measuring loudness over time")
     momentary = momentary_loudness(audio, sr)
+    step(0.9, "Checking the mix")
+    mix = mix_profile(audio, sr) if audio.shape[0] > LOUDNESS_BLOCK_S * sr else None     # too short to judge
     step(1.0, "Analyzed")
-    return TrackAnalysis(fmt, measurements, clipping, overview, spectrum, momentary)
+    return TrackAnalysis(fmt, measurements, clipping, overview, spectrum, momentary, mix)
 
 
 def analyze_file(path: str | Path, progress: ProgressFn | None = None) -> TrackAnalysis:

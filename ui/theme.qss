@@ -452,6 +452,12 @@ QFrame#Notice[level="info"] { background: @accent_faint; border-color: @accent_b
 QFrame#Notice QLabel { background: transparent; }
 QLabel#NoticeText { color: @text; font-size: @size_small; }
 
+QFrame#Suggestion { border-radius: @radius_md; border: 1px solid @border; background: @surface_raised; }
+QFrame#Suggestion[choice="accepted"] { background: @accent_faint; border-color: @accent_border; }
+QFrame#Suggestion QLabel { background: transparent; }
+QFrame#Suggestion QLabel#Chip { background: @neutral_soft; }
+QLabel#SuggestionTitle { font-size: @size_body; font-weight: 600; }
+
 QLabel#Reassurance { color: @text_faint; font-size: @size_small; }
 QLabel#BulletText { color: @text_muted; font-size: @size_body; }
 

@@ -30,7 +30,7 @@ DOCS = Path(__file__).resolve().parent.parent / "docs"
 SIMPLE_TRACK = 3              # "Paper Planes": already clipped, so the warning shows
 ADVANCED_TRACK = 0
 PLAY_FROM_S = 8.5             # plays ~1.5 s before the grab, so the player shows about 0:10
-SETTLE_S = 0.6                # lets layouts, fades and the live meters settle before a grab
+SETTLE_S = 2.0                # lets layouts, fades and the live meters settle before a grab
 
 
 def pump(app: QApplication, seconds: float) -> None:

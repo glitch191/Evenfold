@@ -92,7 +92,7 @@ class MainWindow(QMainWindow):
         s = self.session
         s.selectionChanged.connect(lambda _uid: self._sync_player())
         s.trackChanged.connect(self._on_track_changed)
-        s.aboutToStart.connect(lambda dry: None if dry else self.engine.release_files())
+        s.aboutToStart.connect(lambda dry: self.engine.stop_audition() if dry else self.engine.release_files())
         s.notice.connect(lambda _level, text: self.statusBar().showMessage(text, 8000))
         s.batchFinished.connect(self._on_batch_finished)
         s.busyChanged.connect(lambda _busy: self._sync_menus())
