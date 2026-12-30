@@ -9,11 +9,15 @@ version to the other. Level matching is applied inside the same mix.
 Timeline: positions are seconds on the original's timeline. The mastered file
 may start earlier or later (silence at the start was trimmed or extended), so
 mastered frame = original frame - offset, with offset = lead_before - lead_after.
+
+Audition: a suggested fix is rendered in memory and temporarily takes the place
+of the mastered version, always at equal volume, so it can be judged on its own.
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -21,7 +25,8 @@ import soundfile as sf
 from PySide6.QtCore import QElapsedTimer, QIODevice, QObject, QThreadPool, QTimer, Signal
 from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices, QtAudio
 
-from audio.analysis import MOMENTARY_HOP_S
+from audio.analysis import MOMENTARY_HOP_S, integrated_loudness, load_audio
+from audio.fixes import apply_fixes
 
 from .session import Track
 
@@ -118,12 +123,25 @@ class _LoadRelay(QObject):
     loaded = Signal(int, str, object, int)   # generation, version, stereo float32 samples, sample rate
 
 
+class _AuditionRelay(QObject):
+    rendered = Signal(int, object, float)      # token, stereo float32 samples (None = failed), loudness change
+
+
+@dataclass(frozen=True)
+class Audition:
+    uid: int
+    kind: str
+    token: int
+    start_s: float
+
+
 class PlaybackEngine(QObject):
     """Plays the selected track and switches between its versions without a gap."""
 
     stateChanged = Signal(bool)       # playing
     sourceChanged = Signal()          # track, version or loaded buffers changed
     durationChanged = Signal(float)
+    auditionChanged = Signal()        # a suggested fix started or stopped being auditioned
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -135,6 +153,13 @@ class PlaybackEngine(QObject):
         self._devices.audioOutputsChanged.connect(self._on_devices_changed)
         self._relay = _LoadRelay(self)
         self._relay.loaded.connect(self._on_loaded)
+        self._audition_relay = _AuditionRelay(self)
+        self._audition_relay.rendered.connect(self._on_audition_rendered)
+        self.audition: Audition | None = None
+        self.audition_ready = False
+        self._audition_token = 0
+        self._audition_difference = 0.0
+        self._parked: tuple[np.ndarray | None, float, str] = (None, 0.0, "original")   # mastered, offset, version
         self._clock = QElapsedTimer()
         self._clock.start()
         self._generation = 0
@@ -187,6 +212,9 @@ class PlaybackEngine(QObject):
     def _reset(self, paths: dict, offset_s: float) -> None:
         self._stop_sink()
         self._set_playing(False)
+        if self.audition_ready:
+            self.version = self._parked[2]
+        self._forget_audition()
         self._generation += 1
         self._paths, self._offset_s = paths, offset_s
         src = self._source
@@ -224,6 +252,9 @@ class PlaybackEngine(QObject):
             src.fade_step = 1.0 / max(1, int(FADE_S * samplerate))
         else:
             self._mastered_rate = samplerate
+            if self.audition_ready:             # it comes back when the audition ends
+                self._parked = (samples, self._parked[1], self._parked[2])
+                return
             src.mastered = samples
         if src.mastered is not None and self._samplerate and self._mastered_rate != self._samplerate:
             src.mastered = None                 # never happens: mastering keeps the sample rate
@@ -258,6 +289,70 @@ class PlaybackEngine(QObject):
 
     def toggle_version(self) -> None:
         self.set_version("original" if self.version == "mastered" else "mastered")
+
+    # --- auditioning a suggested fix --------------------------------------------
+    def start_audition(self, kind: str, style: str, start_s: float) -> None:
+        """Render the current track with one fix, then play it from `start_s`."""
+        if self.track is None or not self.ready:
+            return
+        self.stop_audition()
+        self.pause()
+        self._audition_token += 1
+        token, path, relay = self._audition_token, self.track.path, self._audition_relay
+        self.audition = Audition(self.track.uid, kind, token, start_s)
+
+        def task() -> None:
+            try:
+                audio, fmt = load_audio(path)
+                before = integrated_loudness(audio, fmt.samplerate)
+                audio, _ = apply_fixes(audio, fmt.samplerate, (kind,), style)
+                difference = integrated_loudness(audio, fmt.samplerate) - before
+                relay.rendered.emit(token, to_stereo(audio), difference if math.isfinite(difference) else 0.0)
+            except Exception:
+                relay.rendered.emit(token, None, 0.0)
+
+        QThreadPool.globalInstance().start(task)
+        self.auditionChanged.emit()
+
+    def _on_audition_rendered(self, token: int, samples: np.ndarray | None, difference: float) -> None:
+        if self.audition is None or token != self.audition.token:
+            return                      # stopped, or another track was selected meanwhile
+        if samples is None:
+            self.stop_audition()
+            return
+        src = self._source
+        self._parked = (src.mastered, self._offset_s, self.version)
+        self.audition_ready = True
+        self._audition_difference = difference
+        src.mastered, src.offset, self._offset_s = samples, 0, 0.0
+        self.version = "mastered"
+        src.target = 1.0
+        self._apply_gains()
+        self.seek(self.audition.start_s)
+        self.play()
+        self.sourceChanged.emit()
+        self.auditionChanged.emit()
+
+    def stop_audition(self) -> None:
+        """Stop listening to a fix and bring the real mastered version back."""
+        if self.audition is None:
+            return
+        ready, parked = self.audition_ready, self._parked
+        if ready:
+            self.pause()
+            src = self._source
+            src.mastered, self._offset_s, self.version = parked
+            src.offset = int(round(self._offset_s * self._samplerate))
+            src.mix = src.target = 1.0 if self.version == "mastered" else 0.0
+        self._forget_audition()
+        self._apply_gains()
+        self.sourceChanged.emit()
+
+    def _forget_audition(self) -> None:
+        if self.audition is not None:
+            self.audition, self.audition_ready = None, False
+            self._parked = (None, 0.0, "original")
+            self.auditionChanged.emit()
 
     # --- transport ---------------------------------------------------------------
     @property
@@ -388,16 +483,19 @@ class PlaybackEngine(QObject):
         The louder version is turned down, since playback can't go above full scale.
         """
         r = self._result
-        if r is None or not r.ok or self.track is None or self.track.analysis is None:
+        if self.audition_ready:
+            difference = self._audition_difference
+        elif r is None or not r.ok or self.track is None or self.track.analysis is None:
             return None
-        difference = r.after.lufs - self.track.analysis.measurements.lufs
+        else:
+            difference = r.after.lufs - self.track.analysis.measurements.lufs
         if not math.isfinite(difference):
             return None
         return (1.0, 10 ** (-difference / 20)) if difference > 0 else (10 ** (difference / 20), 1.0)
 
     def _apply_gains(self) -> None:
         src = self._source
-        gains = self._matched_gains() if self.level_match else None
+        gains = self._matched_gains() if self.level_match or self.audition_ready else None
         src.gain_original, src.gain_mastered = gains or (1.0, 1.0)
         src.volume = max(0.0, min(1.0, self.volume))
 
@@ -459,7 +557,7 @@ class PlaybackEngine(QObject):
     def momentary_lufs(self) -> float | None:
         if self.track is None or not self._playing:
             return None
-        if self.version == "mastered" and self._result is not None:
+        if self.version == "mastered" and self._result is not None and not self.audition_ready:
             curve = self._result.momentary_after
         else:
             curve = self.track.analysis.momentary if self.track.analysis else None

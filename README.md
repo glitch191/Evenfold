@@ -44,6 +44,7 @@ processed, but nothing is saved.
 | **Even gaps** | Silence at the start and end of each song is evened out, so the album flows with the same pause between tracks. Songs that run straight into the next one are left as they are. |
 | **Original formats** | Each file keeps its own bit depth and sample rate (16/24/32-bit, 44.1 to 192 kHz), even when the album mixes them. |
 | **Honest warnings** | Files that are already clipped (distorted) are flagged, with an explanation of what that means. |
+| **Suggested fixes** *(you decide)* | Spots highs that are harsh, an unbalanced tone or a messy low end, and suggests a gentle correction. Listen to each one with and without the fix, at equal volume, then apply or ignore it. |
 | **Tone matching** *(optional)* | Gently nudges the bass/mids/treble of each song toward a reference track you pick. |
 
 Everything is explained as you go: hover over any button or setting, or open
@@ -129,14 +130,16 @@ For every file, in parallel:
 1. Read the exact sample format, then the audio as 64-bit float.
 2. Measure integrated loudness (ITU-R BS.1770-4), 4x-oversampled true peak and
    existing clipping.
-3. Optional tone matching: 5-band comparison with the reference track, gentle
+3. Suggested fixes you accepted: low-end cleanup, a dynamic EQ on harsh highs
+   (2-10 kHz, only while they stick out) and a tone EQ, each ±3 dB at most.
+4. Optional tone matching: 5-band comparison with the reference track, gentle
    shelf/peak filters (±3 dB at most).
-4. Gain to the loudness target.
-5. Look-ahead true-peak limiter (always after the gain), with a guaranteed
+5. Gain to the loudness target.
+6. Look-ahead true-peak limiter (always after the gain), with a guaranteed
    ceiling; a little make-up gain is added when limiting pulls the loudness
    below the target.
-6. Silence normalisation: a 0.1 s lead-in and matching trailing silence.
-7. Write a new WAV in the source's own format, atomically, with title, artist,
+7. Silence normalisation: a 0.1 s lead-in and matching trailing silence.
+8. Write a new WAV in the source's own format, atomically, with title, artist,
    album and track number tags.
 
 The same input and settings always give byte-for-byte identical output.

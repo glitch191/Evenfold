@@ -86,6 +86,7 @@ class MasteringSettings:
     suffix: str = "_mastered"
     album: str = ""
     album_artist: str = ""
+    style: str = "general"               # key of fixes.STYLES: what the tone suggestion compares with
 
     def copy(self) -> "MasteringSettings":
         return MasteringSettings(**asdict(self))

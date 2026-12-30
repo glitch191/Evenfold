@@ -39,7 +39,7 @@ COLUMNS = (
     "Track", "Title", "Source file", "Format", "Output format",
     "Loudness before (LUFS)", "Loudness after (LUFS)", "Gain (dB)",
     "True peak before (dBTP)", "True peak after (dBTP)", "Limiting (dB)",
-    "Clipping in source", "Tone matching", "Result", "Details", "Output file",
+    "Clipping in source", "Fixes", "Tone matching", "Result", "Details", "Output file",
 )
 
 
@@ -65,6 +65,7 @@ def _row(entry: ReportEntry) -> dict[str, str]:
         "True peak after (dBTP)": _num(r.after.true_peak_db) if r else "",
         "Limiting (dB)": _num(r.limiter.max_reduction_db) if r else "",
         "Clipping in source": ("Yes" if entry.clipping.clipped else "No") if entry.clipping else "",
+        "Fixes": " ".join(r.fixes) if r else "",
         "Tone matching": ", ".join(b.description for b in r.eq_bands) if r and r.eq_bands else "",
         "Result": "",
         "Details": "",

@@ -93,7 +93,8 @@ def describe_result(result: "TrackResult", target_lufs: float, ceiling_dbtp: flo
     else:
         desc.details.append("Peaks were already safe, so the limiter didn't need to step in.")
 
-    if result.is_eq_reference:
+    desc.details.extend(result.fixes)
+    if result.is_eq_reference and not result.fixes:
         desc.details.append("This is the tone reference for the album, so its tone was kept as is.")
     elif result.eq_bands:
         moves = ", ".join(b.description for b in result.eq_bands)

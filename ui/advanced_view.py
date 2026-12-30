@@ -20,6 +20,7 @@ from .widgets import (
     MasterPanel,
     PlayerCard,
     ResultsTable,
+    SuggestionsCard,
     SummaryCard,
     TrackTable,
     TruePeakCard,
@@ -113,6 +114,8 @@ class AdvancedView(QWidget):
         self.master = MasterPanel(session)
         self.master.openOutputRequested.connect(self.openOutputRequested)
         c.addWidget(self.master)
+        self.suggestions = SuggestionsCard(session, engine)
+        c.addWidget(self.suggestions)
         self.loudness = LoudnessCard(session)
         c.addWidget(self.loudness)
         c.addWidget(TruePeakCard(session))

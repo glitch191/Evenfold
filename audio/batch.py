@@ -36,6 +36,7 @@ from .analysis import (
     spectrum_profile,
     waveform_overview,
 )
+from .fixes import apply_fixes
 from .metadata import TrackMetadata, apply_info_strings, write_id3
 from .processing import (
     Cancelled,
@@ -133,6 +134,7 @@ class TrackJob:
     track_number: int | None = None
     track_total: int | None = None
     analysis: TrackAnalysis | None = None
+    fixes: tuple[str, ...] = ()          # accepted suggestions (kinds from the fixes module)
     output_path: str | None = None
 
 
@@ -153,6 +155,7 @@ class TrackResult:
     eq_bands: tuple[EqBand, ...] = ()
     eq_reference: str | None = None
     is_eq_reference: bool = False
+    fixes: tuple[str, ...] = ()          # what each accepted fix did, in plain language
     silence: SilenceReport | None = None
     dithered: bool = False
     overview_after: WaveformOverview | None = None
@@ -279,9 +282,15 @@ def _process_track(
         analysis = analyze_audio(audio, fmt, lambda f, t: step(0.02 + 0.2 * f, t))
 
     is_reference = bool(settings.eq_match and settings.eq_reference and _key(settings.eq_reference) == _key(job.path))
+    fix_lines: tuple[str, ...] = ()
+    spectrum_before = analysis.spectrum
+    if job.fixes:
+        step(0.2, "Applying your fixes")
+        audio, fix_lines = apply_fixes(audio, sr, job.fixes, settings.style)
+        spectrum_before = spectrum_profile(audio, sr)
     eq_bands: tuple[EqBand, ...] = ()
     if reference is not None and not is_reference:
-        eq_bands = eq_match_bands(analysis.spectrum, reference, settings.eq_strength)
+        eq_bands = eq_match_bands(spectrum_before, reference, settings.eq_strength)
 
     outcome = master_audio(audio, sr, settings, eq_bands, lambda f, t: step(0.22 + 0.55 * f, t), cancel)
     del audio
@@ -322,6 +331,7 @@ def _process_track(
         eq_bands=eq_bands,
         eq_reference=settings.eq_reference if settings.eq_match else None,
         is_eq_reference=is_reference,
+        fixes=fix_lines,
         silence=outcome.silence,
         dithered=dither,
         overview_after=overview,
