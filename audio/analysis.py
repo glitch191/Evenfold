@@ -59,6 +59,13 @@ HARSH_BANDS: tuple[tuple[float, float, float], ...] = (
     (4500.0, 10000.0, -1.5),
 )
 HARSH_FRAME_S = 0.005
+
+# Where stereo width is judged (Hz). Below that, the bass belongs in the center.
+WIDTH_BANDS: tuple[tuple[float, float], ...] = (
+    (300.0, 1000.0),
+    (1000.0, 4000.0),
+    (4000.0, 10000.0),
+)
 _HARSH_MOMENT_S = 8.0
 _MID_BAND = (200.0, 2000.0)
 _BASS_BAND = (30.0, 120.0)
@@ -436,6 +443,7 @@ class MixProfile:
     dc_offset: float
     correlation: float         # left/right correlation, 1 = mono, below 0 = cancels in mono
     balance_db: float          # left minus right
+    width_db: tuple[float, ...] = ()       # side relative to mid in each WIDTH_BANDS band (stereo only)
 
 
 def band_signal(audio: np.ndarray, samplerate: int, lo: float, hi: float) -> np.ndarray:
@@ -467,6 +475,20 @@ def _ratio_db(a: float, b: float) -> float:
     return max(FLOOR_DB, 10.0 * math.log10((a + 1e-20) / (b + 1e-20)))
 
 
+def stereo_width_db(audio: np.ndarray, samplerate: int) -> tuple[float, ...]:
+    """Side level relative to mid level in each WIDTH_BANDS band (empty unless stereo)."""
+    if audio.shape[1] != 2:
+        return ()
+    mid_side = np.stack([audio[:, 0] + audio[:, 1], audio[:, 0] - audio[:, 1]], axis=1)
+    widths = []
+    for lo, hi in WIDTH_BANDS:
+        if hi >= samplerate * 0.45:
+            break
+        power = np.square(band_signal(mid_side, samplerate, lo, hi)).mean(axis=0)
+        widths.append(_ratio_db(float(power[1]), float(power[0])))
+    return tuple(widths)
+
+
 def mix_profile(audio: np.ndarray, samplerate: int) -> MixProfile:
     mid = mid_level_db(audio, samplerate)
     frame = max(1, int(round(HARSH_FRAME_S * samplerate)))
@@ -494,7 +516,8 @@ def mix_profile(audio: np.ndarray, samplerate: int) -> MixProfile:
         if ll > 0 and rr > 0:
             correlation = lr / math.sqrt(ll * rr)
     return MixProfile(excess, band_index, at_s, subsonic, width,
-                      float(np.max(np.abs(audio.mean(axis=0)))), correlation, balance)
+                      float(np.max(np.abs(audio.mean(axis=0)))), correlation, balance,
+                      stereo_width_db(audio, samplerate))
 
 
 # ---------------------------------------------------------------------------

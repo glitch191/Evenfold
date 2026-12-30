@@ -170,8 +170,8 @@ TIPS: dict[str, tuple[str, str]] = {
     ),
     "music_style": (
         "Music style",
-        "Each style has its own usual balance between bass, mids and highs. The tone suggestion "
-        "compares your track with the style chosen here. It's remembered for your next albums.",
+        "Each style has its own usual balance between bass, mids and highs, and its own stereo width. "
+        "The tone and width suggestions compare your track with the style chosen here. It's remembered for your next albums.",
     ),
     "fix_listen": (
         "Listen",

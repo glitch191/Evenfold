@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gap", type=float, default=2.0, help="seconds between tracks (default 2)")
     parser.add_argument("--fix", action="store_true", help="apply every suggested fix")
     parser.add_argument("--style", choices=sorted(STYLES), default=DEFAULT_STYLE,
-                        help="style the tone suggestion compares with")
+                        help="style the tone and width suggestions compare with")
     parser.add_argument("--workers", type=int, default=None, help="tracks processed in parallel")
     args = parser.parse_args(argv)
 
@@ -68,7 +68,8 @@ def main(argv: list[str] | None = None) -> int:
         jobs.append(TrackJob(path=path, title=title, track_number=number or i + 1, track_total=len(paths)))
         if args.fix:
             jobs[-1].analysis = analyze_file(path)
-            jobs[-1].fixes = tuple(s.kind for s in suggest_fixes(jobs[-1].analysis, args.style))
+            jobs[-1].fixes = tuple(s.kind for s in suggest_fixes(
+                jobs[-1].analysis, args.style, settings.target_lufs, settings.ceiling_dbtp))
 
     started = time.perf_counter()
     results = run_batch(jobs, settings, dry_run=args.dry_run, workers=args.workers)

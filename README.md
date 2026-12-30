@@ -44,7 +44,7 @@ processed, but nothing is saved.
 | **Even gaps** | Silence at the start and end of each song is evened out, so the album flows with the same pause between tracks. Songs that run straight into the next one are left as they are. |
 | **Original formats** | Each file keeps its own bit depth and sample rate (16/24/32-bit, 44.1 to 192 kHz), even when the album mixes them. |
 | **Honest warnings** | Files that are already clipped (distorted) are flagged, with an explanation of what that means. |
-| **Suggested fixes** *(you decide)* | Spots highs that are harsh, an unbalanced tone or a messy low end, and suggests a gentle correction. Listen to each one with and without the fix, at equal volume, then apply or ignore it. |
+| **Suggested fixes** *(you decide)* | Spots highs that are harsh, an unbalanced tone, a messy low end, a narrow stereo image, peaks that are hard to tame or a thin sound, and suggests a gentle correction. Listen to each one with and without the fix, at equal volume, then apply or ignore it. |
 | **Tone matching** *(optional)* | Gently nudges the bass/mids/treble of each song toward a reference track you pick. |
 
 Everything is explained as you go: hover over any button or setting, or open
@@ -130,8 +130,9 @@ For every file, in parallel:
 1. Read the exact sample format, then the audio as 64-bit float.
 2. Measure integrated loudness (ITU-R BS.1770-4), 4x-oversampled true peak and
    existing clipping.
-3. Suggested fixes you accepted: low-end cleanup, a dynamic EQ on harsh highs
-   (2-10 kHz, only while they stick out) and a tone EQ, each ±3 dB at most.
+3. Suggested fixes you accepted, each ±3 dB at most: low-end cleanup, a dynamic
+   EQ on harsh highs (2-10 kHz, only while they stick out), a tone EQ, stereo
+   widening above 300 Hz, gentle "glue" compression and light saturation.
 4. Optional tone matching: 5-band comparison with the reference track, gentle
    shelf/peak filters (±3 dB at most).
 5. Gain to the loudness target.

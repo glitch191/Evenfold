@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.ndimage import maximum_filter1d, uniform_filter1d
-from scipy.signal import butter, sosfiltfilt
+from scipy.signal import butter, sosfilt, sosfiltfilt
 
 from .analysis import (
     FLOOR_DB,
@@ -22,18 +22,23 @@ from .analysis import (
     HARSH_FRAME_S,
     MixProfile,
     SpectrumProfile,
+    WIDTH_BANDS,
     TrackAnalysis,
     band_signal,
     frame_level_db,
     mid_level_db,
     spectrum_profile,
+    stereo_width_db,
 )
-from .processing import EQ_FILTERS, EqBand, apply_eq
+from .processing import DEFAULT_CEILING_DBTP, DEFAULT_TARGET_LUFS, EQ_FILTERS, EqBand, apply_eq
 
 HARSHNESS = "harshness"
 TONE = "tone"
 LOW_END = "low_end"
-FIX_ORDER = (LOW_END, HARSHNESS, TONE)      # processing order: each step hears the previous one's result
+WIDTH = "width"
+GLUE = "glue"
+WARMTH = "warmth"
+FIX_ORDER = (LOW_END, HARSHNESS, TONE, WIDTH, GLUE, WARMTH)      # processing order: each step hears the previous one's result
 
 # Dynamic EQ: a band is turned down only while it is louder than its threshold (see HARSH_BANDS).
 HARSH_SUGGEST_DB = 1.0            # suggest when the loudest 10 % of the track exceeds the threshold by this much
@@ -59,6 +64,31 @@ MONO_BASS_HZ = 100.0
 SUBSONIC_SUGGEST_DB = -15.0       # rumble below SUBSONIC_HZ, relative to the bass
 WIDE_BASS_SUGGEST_DB = -12.0      # side level relative to mid level in the bass
 DC_SUGGEST = 0.003
+
+# Stereo width: only the side signal is raised, so the mono sum never changes.
+WIDTH_TARGET_DB = -5.5            # side relative to mid in a commercial drum & bass master
+_WIDTH_TOLERANCE_DB = {"general": 7.0, "electronic": 4.0}     # narrower than the target by this much
+WIDTH_FLOOR_DB = -25.0            # below this a band is practically mono: raising it would only add noise
+WIDTH_AMOUNT = 0.5
+WIDTH_MAX_GAIN_DB = 3.0
+
+# Glue: a slow, stereo-linked compressor that shares the work with the limiter.
+GLUE_SUGGEST_DB = 3.5             # suggest when the limiter would have to hold peaks back by this much
+GLUE_RATIO = 2.0
+GLUE_THRESHOLD_DB = 3.0           # relative to the typical level of the track
+GLUE_KNEE_DB = 6.0
+GLUE_MAX_CUT_DB = 3.0
+GLUE_ATTACK_S = 0.010
+GLUE_RELEASE_S = 0.120
+GLUE_SIDECHAIN_HZ = 100.0         # the kick and the sub don't pump the rest of the mix
+_GLUE_FRAME_S = 0.001
+
+# Warmth: soft saturation of what is below WARMTH_MAX_HZ, so the highs stay clean and no
+# audible harmonic is high enough to alias.
+WARMTH_SUGGEST_PLR_DB = 12.0      # suggest when the peaks tower this far above the body of the sound
+WARMTH_DRIVE = 0.12               # level into the saturation; from 0.18 up, the highs got audibly brighter
+WARMTH_BIAS = 0.15                # asymmetry: adds the even harmonics that sound warm
+WARMTH_MAX_HZ = 4000.0
 
 PHASE_WARNING_CORRELATION = 0.0
 BALANCE_WARNING_DB = 1.5
@@ -105,8 +135,18 @@ def _low_end_problems(mix: MixProfile) -> list[str]:
     return problems
 
 
-def suggest_fixes(analysis: TrackAnalysis, style: str = DEFAULT_STYLE) -> list[Suggestion]:
-    mix = analysis.mix
+def is_narrow(mix: MixProfile, style: str) -> bool:
+    """True when a band has some stereo content, but clearly less than usual for the style."""
+    if mix.correlation < PHASE_WARNING_CORRELATION:
+        return False        # already cancels in mono: more side signal would make it worse
+    limit = WIDTH_TARGET_DB - _WIDTH_TOLERANCE_DB.get(style, _WIDTH_TOLERANCE_DB[DEFAULT_STYLE])
+    return any(WIDTH_FLOOR_DB <= width < limit for width in mix.width_db)
+
+
+def suggest_fixes(analysis: TrackAnalysis, style: str = DEFAULT_STYLE, target_lufs: float = DEFAULT_TARGET_LUFS,
+                  ceiling_dbtp: float = DEFAULT_CEILING_DBTP) -> list[Suggestion]:
+    """The loudness target matters too: the louder the master, the more the peaks have to be held back."""
+    mix, m = analysis.mix, analysis.measurements
     if mix is None or not math.isfinite(analysis.measurements.lufs):
         return []
     loudest_s = _loudest_moment(analysis)
@@ -137,6 +177,30 @@ def suggest_fixes(analysis: TrackAnalysis, style: str = DEFAULT_STYLE) -> list[S
         suggestions.append(Suggestion(
             LOW_END, "Clean up the low end", " ".join(problems),
             f"Removes what is below {SUBSONIC_HZ:g} Hz and centers the bass below {MONO_BASS_HZ:g} Hz.",
+            loudest_s,
+        ))
+    if is_narrow(mix, style):
+        suggestions.append(Suggestion(
+            WIDTH, "Widen the stereo image",
+            "Part of this track sits close to the center, which can make it sound small on speakers and headphones.",
+            f"Raises the sides by up to {WIDTH_MAX_GAIN_DB:g} dB above {WIDTH_BANDS[0][0]:g} Hz. "
+            "The bass stays in the center and nothing changes in mono.",
+            loudest_s,
+        ))
+    held_back_db = m.true_peak_db + target_lufs - m.lufs - ceiling_dbtp
+    if held_back_db >= GLUE_SUGGEST_DB:
+        suggestions.append(Suggestion(
+            GLUE, "Glue the mix together",
+            f"At the loudness you chose, the loudest peaks would have to be held back by about {held_back_db:.0f} dB, "
+            "which can take the punch away.",
+            f"Gentle compression, {GLUE_MAX_CUT_DB:g} dB at most, so the limiter has less to do.",
+            loudest_s,
+        ))
+    if m.true_peak_db - m.lufs >= WARMTH_SUGGEST_PLR_DB:
+        suggestions.append(Suggestion(
+            WARMTH, "Add a touch of warmth",
+            "The peaks are sharp compared with the body of the sound, which can come across as thin or clinical.",
+            "Light saturation of the lows and mids: rounder peaks and a slightly fuller sound.",
             loudest_s,
         ))
     return suggestions
@@ -237,6 +301,62 @@ def clean_low_end(audio: np.ndarray, samplerate: int) -> np.ndarray:
     return out
 
 
+def widen(audio: np.ndarray, samplerate: int) -> tuple[np.ndarray, float]:
+    """Raise the side signal in the bands that are narrow. Returns the audio and the largest gain in dB."""
+    side = None
+    largest = 0.0
+    for (lo, hi), width in zip(WIDTH_BANDS, stereo_width_db(audio, samplerate)):
+        gain_db = min((WIDTH_TARGET_DB - width) * WIDTH_AMOUNT, WIDTH_MAX_GAIN_DB)
+        if width < WIDTH_FLOOR_DB or gain_db < 0.1:
+            continue
+        if side is None:
+            side = (audio[:, 0] - audio[:, 1]) / 2.0
+            added = np.zeros_like(side)
+        added += band_signal(side, samplerate, lo, hi) * (10.0 ** (gain_db / 20.0) - 1.0)
+        largest = max(largest, gain_db)
+    if side is None:
+        return audio, 0.0
+    return audio + np.stack([added, -added], axis=1), largest
+
+
+def glue(audio: np.ndarray, samplerate: int) -> tuple[np.ndarray, float]:
+    """Gentle bus compression. Returns the audio and the deepest cut in dB."""
+    frame = max(1, int(round(_GLUE_FRAME_S * samplerate)))
+    sidechain = sosfilt(butter(2, GLUE_SIDECHAIN_HZ, "high", fs=samplerate, output="sos"), audio, axis=0)
+    level = frame_level_db(sidechain, frame)
+    if level.size == 0:
+        return audio, 0.0
+    power = 10.0 ** (level / 10.0)
+    typical = 10.0 * math.log10(float(power[power >= power.mean() / 10.0].mean()))
+    over = level - typical - GLUE_THRESHOLD_DB
+    knee = np.clip(over + GLUE_KNEE_DB / 2.0, 0.0, GLUE_KNEE_DB)
+    curve = np.where(over > GLUE_KNEE_DB / 2.0, over, knee ** 2 / (2.0 * GLUE_KNEE_DB))
+    wanted = np.minimum(curve * (1.0 - 1.0 / GLUE_RATIO), GLUE_MAX_CUT_DB)
+    attack = 1.0 - math.exp(-_GLUE_FRAME_S / GLUE_ATTACK_S)
+    release = 1.0 - math.exp(-_GLUE_FRAME_S / GLUE_RELEASE_S)
+    cut, state = np.empty(wanted.size), 0.0
+    for i, target in enumerate(wanted.tolist()):
+        state += (target - state) * (attack if target > state else release)
+        cut[i] = state
+    centers = (np.arange(cut.size) + 0.5) * frame
+    gain = 10.0 ** (-np.interp(np.arange(audio.shape[0]), centers, cut) / 20.0)
+    return audio * gain[:, None], float(cut.max())
+
+
+def warm(audio: np.ndarray, samplerate: int) -> np.ndarray:
+    """Add soft harmonics to what is below about WARMTH_MAX_HZ; the highs go around the saturation."""
+    mid = mid_level_db(audio, samplerate)
+    if not mid > FLOOR_DB:
+        return audio
+    top = min(WARMTH_MAX_HZ, samplerate * 0.1)
+    low = sosfiltfilt(butter(2, top, "low", fs=samplerate, output="sos"), audio, axis=0)
+    drive = WARMTH_DRIVE / 10.0 ** (mid / 20.0)
+    slope = 1.0 - math.tanh(WARMTH_BIAS) ** 2          # keeps quiet passages at the same level
+    shaped = (np.tanh(low * drive + WARMTH_BIAS) - math.tanh(WARMTH_BIAS)) / (drive * slope)
+    added = sosfiltfilt(butter(2, SUBSONIC_HZ, "high", fs=samplerate, output="sos"), shaped - low, axis=0)
+    return audio + added
+
+
 def apply_fixes(audio: np.ndarray, samplerate: int, kinds: Collection[str],
                 style: str = DEFAULT_STYLE) -> tuple[np.ndarray, tuple[str, ...]]:
     """Apply the accepted fixes. Returns the audio and a plain-language line per fix.
@@ -260,4 +380,15 @@ def apply_fixes(audio: np.ndarray, samplerate: int, kinds: Collection[str],
             if bands:
                 audio = apply_eq(audio, samplerate, bands)
                 lines.append(f"Tone balanced ({', '.join(b.description for b in bands)}).")
+        elif kind == WIDTH:
+            audio, largest = widen(audio, samplerate)
+            if largest:
+                lines.append(f"Stereo image widened (sides raised by up to {largest:.1f} dB, bass left in the center).")
+        elif kind == GLUE:
+            audio, deepest = glue(audio, samplerate)
+            if deepest >= 0.1:
+                lines.append(f"Dynamics gently glued together (up to {deepest:.1f} dB of compression).")
+        elif kind == WARMTH:
+            audio = warm(audio, samplerate)
+            lines.append("A touch of warmth added.")
     return audio, tuple(lines)
