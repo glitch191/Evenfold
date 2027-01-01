@@ -47,15 +47,9 @@ HARSH_MAX_CUT_DB = 1.5           # more than this made real mixes sound dull
 HARSH_RELEASE_DB_PER_S = 40.0
 
 # Usual tonal balance per analysis.TONE_BANDS, in dB relative to the mean of the bands.
-# "electronic" comes from a commercial drum & bass master, with 2 dB more bass: matching its
-# bass exactly took too much weight away.
-STYLES: dict[str, str] = {"general": "Any style", "electronic": "Electronic, drum & bass"}
-DEFAULT_STYLE = "general"
-_TONE_TARGETS: dict[str, tuple[float, ...]] = {
-    "general": (14.5, 5.0, -1.0, -7.0, -11.5),
-    "electronic": (13.6, 4.6, 0.1, -6.4, -11.9),
-}
-_TONE_TOLERANCE_DB = {"general": 3.0, "electronic": 2.0}      # "any style" has to accept far more variety
+# Finished songs vary a lot, so only clear deviations count. A reference track is more precise.
+_TONE_TARGET = (14.5, 5.0, -1.0, -7.0, -11.5)
+_TONE_TOLERANCE_DB = 3.0
 TONE_AMOUNT = 0.5
 TONE_MAX_GAIN_DB = 3.0
 
@@ -67,7 +61,7 @@ DC_SUGGEST = 0.003
 
 # Stereo width: only the side signal is raised, so the mono sum never changes.
 WIDTH_TARGET_DB = -5.5            # side relative to mid in a commercial drum & bass master
-_WIDTH_TOLERANCE_DB = {"general": 7.0, "electronic": 4.0}     # narrower than the target by this much
+_WIDTH_TOLERANCE_DB = 5.0         # suggest when a band is narrower than the target by this much
 WIDTH_FLOOR_DB = -25.0            # below this a band is practically mono: raising it would only add noise
 WIDTH_AMOUNT = 0.5
 WIDTH_MAX_GAIN_DB = 3.0
@@ -110,15 +104,14 @@ class Suggestion:
 # Suggestions
 # ---------------------------------------------------------------------------
 
-def tone_bands(spectrum: SpectrumProfile, style: str) -> tuple[EqBand, ...]:
-    """Gentle EQ moves (max ±3 dB) for the bands that fall outside the style's usual range."""
+def tone_bands(spectrum: SpectrumProfile) -> tuple[EqBand, ...]:
+    """Gentle EQ moves (max ±3 dB) for the bands that fall outside the usual range."""
     if np.any(spectrum.band_db <= FLOOR_DB + 20):
         return ()           # nearly silent, or missing a whole part of the spectrum
-    style = style if style in STYLES else DEFAULT_STYLE
-    deviation = spectrum.band_db - spectrum.band_db.mean() - np.array(_TONE_TARGETS[style])
+    deviation = spectrum.band_db - spectrum.band_db.mean() - np.array(_TONE_TARGET)
     bands = []
     for (kind, freq, q, label), off in zip(EQ_FILTERS, deviation):
-        if abs(off) > _TONE_TOLERANCE_DB[style]:
+        if abs(off) > _TONE_TOLERANCE_DB:
             gain = float(np.clip(-off * TONE_AMOUNT, -TONE_MAX_GAIN_DB, TONE_MAX_GAIN_DB))
             bands.append(EqBand(kind, freq, q, round(gain, 2), label))
     return tuple(bands)
@@ -135,15 +128,15 @@ def _low_end_problems(mix: MixProfile) -> list[str]:
     return problems
 
 
-def is_narrow(mix: MixProfile, style: str) -> bool:
-    """True when a band has some stereo content, but clearly less than usual for the style."""
+def is_narrow(mix: MixProfile) -> bool:
+    """True when a band has some stereo content, but clearly less than usual."""
     if mix.correlation < PHASE_WARNING_CORRELATION:
         return False        # already cancels in mono: more side signal would make it worse
-    limit = WIDTH_TARGET_DB - _WIDTH_TOLERANCE_DB.get(style, _WIDTH_TOLERANCE_DB[DEFAULT_STYLE])
+    limit = WIDTH_TARGET_DB - _WIDTH_TOLERANCE_DB
     return any(WIDTH_FLOOR_DB <= width < limit for width in mix.width_db)
 
 
-def suggest_fixes(analysis: TrackAnalysis, style: str = DEFAULT_STYLE, target_lufs: float = DEFAULT_TARGET_LUFS,
+def suggest_fixes(analysis: TrackAnalysis, target_lufs: float = DEFAULT_TARGET_LUFS,
                   ceiling_dbtp: float = DEFAULT_CEILING_DBTP) -> list[Suggestion]:
     """The loudness target matters too: the louder the master, the more the peaks have to be held back."""
     mix, m = analysis.mix, analysis.measurements
@@ -160,7 +153,7 @@ def suggest_fixes(analysis: TrackAnalysis, style: str = DEFAULT_STYLE, target_lu
             f"Turns them down by up to {HARSH_MAX_CUT_DB:g} dB, only while they stick out.",
             mix.harsh_at_s,
         ))
-    bands = tone_bands(analysis.spectrum, style)
+    bands = tone_bands(analysis.spectrum)
     if bands:
         strong = [b.label.lower() for b in bands if b.gain_db < 0]
         weak = [b.label.lower() for b in bands if b.gain_db > 0]
@@ -168,7 +161,7 @@ def suggest_fixes(analysis: TrackAnalysis, style: str = DEFAULT_STYLE, target_lu
         parts += [f"little {' and '.join(weak)}"] if weak else []
         suggestions.append(Suggestion(
             TONE, "Balance the tone",
-            f"Compared with the usual balance for this style, this track has {' but '.join(parts)}.",
+            f"Compared with the usual balance of finished songs, this track has {' but '.join(parts)}.",
             f"Gentle EQ: {', '.join(b.description for b in bands)}.",
             loudest_s,
         ))
@@ -179,7 +172,7 @@ def suggest_fixes(analysis: TrackAnalysis, style: str = DEFAULT_STYLE, target_lu
             f"Removes what is below {SUBSONIC_HZ:g} Hz and centers the bass below {MONO_BASS_HZ:g} Hz.",
             loudest_s,
         ))
-    if is_narrow(mix, style):
+    if is_narrow(mix):
         suggestions.append(Suggestion(
             WIDTH, "Widen the stereo image",
             "Part of this track sits close to the center, which can make it sound small on speakers and headphones.",
@@ -247,7 +240,7 @@ def album_outlier_warning(analysis: TrackAnalysis, album: list[TrackAnalysis]) -
     if abs(off) < ALBUM_OUTLIER_DB:
         return None
     return (f"This track sounds clearly {'brighter' if off > 0 else 'darker'} than the rest of the album. "
-            "Tone matching (Advanced Settings) can bring it closer.")
+            "Choosing a reference track can bring it closer.")
 
 
 # ---------------------------------------------------------------------------
@@ -357,8 +350,7 @@ def warm(audio: np.ndarray, samplerate: int) -> np.ndarray:
     return audio + added
 
 
-def apply_fixes(audio: np.ndarray, samplerate: int, kinds: Collection[str],
-                style: str = DEFAULT_STYLE) -> tuple[np.ndarray, tuple[str, ...]]:
+def apply_fixes(audio: np.ndarray, samplerate: int, kinds: Collection[str]) -> tuple[np.ndarray, tuple[str, ...]]:
     """Apply the accepted fixes. Returns the audio and a plain-language line per fix.
 
     The tone is measured after the other fixes, so highs that were already
@@ -376,7 +368,7 @@ def apply_fixes(audio: np.ndarray, samplerate: int, kinds: Collection[str],
             if deepest:
                 lines.append(f"Harsh highs softened by up to {deepest:.1f} dB, only where they stuck out.")
         elif kind == TONE:
-            bands = tone_bands(spectrum_profile(audio, samplerate), style)
+            bands = tone_bands(spectrum_profile(audio, samplerate))
             if bands:
                 audio = apply_eq(audio, samplerate, bands)
                 lines.append(f"Tone balanced ({', '.join(b.description for b in bands)}).")

@@ -7,18 +7,28 @@ thread pools, so the window stays responsive.
 
 from __future__ import annotations
 
+import math
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThreadPool, Signal
 
-from audio.analysis import SourceFormat, TrackAnalysis, UnsupportedFileError, analyze_file, read_source_format
+from audio.analysis import (
+    SourceFormat,
+    SpectrumProfile,
+    TrackAnalysis,
+    UnsupportedFileError,
+    analyze_file,
+    read_source_format,
+    read_reference,
+)
 from audio.batch import (
     MEMORY_BUDGET,
     BatchRunner,
     MemoryBudget,
+    Recipe,
     TrackJob,
     TrackResult,
     default_workers,
@@ -26,9 +36,10 @@ from audio.batch import (
     plan_outputs,
 )
 from audio.fixes import TONE, Suggestion, album_outlier_warning, mix_warnings, suggest_fixes
+from audio.loudness import AUTO_TARGET_RANGE, automatic_target, level_offset
 from audio.metadata import TrackMetadata, guess_from_filename, read_metadata
-from audio.processing import MasteringSettings
-from audio.summary import batch_summary
+from audio.processing import DEFAULT_TARGET_LUFS, TARGET_LUFS_RANGE, MasteringSettings, TrackAdjustment
+from audio.summary import adjustment_summary, batch_summary
 
 from .settings import AppSettings
 
@@ -43,7 +54,7 @@ STATUS_LABELS = {
 
 # Settings that change the exported files (audio, tags or location). Editing any of
 # them after mastering makes the existing results outdated.
-_OUTPUT_FIELDS = ("target_lufs", "ceiling_dbtp", "eq_match", "eq_reference", "eq_strength",
+_OUTPUT_FIELDS = ("target_lufs", "keep_differences", "ceiling_dbtp", "eq_match", "eq_reference", "eq_strength",
                   "even_spacing", "gap_s", "output_subtype", "output_dir", "album", "album_artist")
 FIX_CHOICES = ("accepted", "ignored")
 
@@ -71,6 +82,8 @@ class Track:
     stage: str = ""
     error: str = ""
     fix_choices: dict[str, str] = field(default_factory=dict)    # fix kind -> one of FIX_CHOICES
+    adjustment: TrackAdjustment = TrackAdjustment()              # made by ear, may not be saved yet
+    recipe: Recipe | None = None                                 # what made the mastered file
 
     @property
     def filename(self) -> str:
@@ -85,8 +98,22 @@ class Track:
         return self.analysis is not None
 
 
+@dataclass(frozen=True)
+class ReferenceFile:
+    """A song outside the album that only serves as the tone reference."""
+
+    path: str
+    spectrum: SpectrumProfile
+    lufs: float
+
+    @property
+    def title(self) -> str:
+        return Path(self.path).stem
+
+
 class _AnalysisRelay(QObject):
     finished = Signal(int, object, str, object)   # uid, TrackAnalysis | None, error, TrackMetadata | None
+    referenceRead = Signal(str, object, str)      # path, (SpectrumProfile, LUFS) | None, error
 
 
 class Session(QObject):
@@ -94,6 +121,7 @@ class Session(QObject):
     trackChanged = Signal(int)              # uid: status, progress, analysis, result or metadata
     selectionChanged = Signal(int)          # uid, or -1 when nothing is selected
     settingsChanged = Signal()
+    adjustmentChanged = Signal(int)         # uid: moved by the user, not saved yet
     aboutToStart = Signal(bool)             # dry run; emitted before any file is touched
     busyChanged = Signal(bool)              # a batch started or stopped
     batchProgress = Signal(float, str)      # overall fraction, stage text
@@ -103,13 +131,11 @@ class Session(QObject):
     def __init__(self, app_settings: AppSettings, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self.app_settings = app_settings
-        self.settings = MasteringSettings(
-            target_lufs=app_settings.default_target_lufs,
-            output_subtype=app_settings.output_subtype_override,
-            style=app_settings.music_style,
-        )
+        self.settings = self._default_settings()
         self.tracks: list[Track] = []
         self.selected_uid = -1
+        self.reference_file: ReferenceFile | None = None
+        self.reference_loading = ""             # path of the reference file being read
         self.results_stale = False
         self.last_run_dry: bool | None = None
         self.last_run_ok = True
@@ -118,7 +144,8 @@ class Session(QObject):
         self.output_dirs: list[str] = []
         self._next_uid = 1
         self._batch_uids: list[int] = []
-        self._batch_jobs: list[TrackJob] = []
+        self._batch_recipes: list[Recipe] = []
+        self._adjusting = False                 # the batch only applies adjustments
         self._batch_snapshot: tuple = ()
         self._stale_before_batch = False
 
@@ -126,6 +153,7 @@ class Session(QObject):
         self._analysis_pool.setMaxThreadCount(default_workers())
         self._relay = _AnalysisRelay(self)
         self._relay.finished.connect(self._on_analyzed)
+        self._relay.referenceRead.connect(self._on_reference_read)
 
         self.runner = BatchRunner(self)
         self.runner.trackProgress.connect(self._on_track_progress)
@@ -133,6 +161,54 @@ class Session(QObject):
         self.runner.progress.connect(self._on_batch_progress)
         self.runner.finished.connect(self._on_batch_finished)
         self._stage = ""
+
+    def _default_settings(self) -> MasteringSettings:
+        target = self.app_settings.default_target_lufs
+        return MasteringSettings(target_lufs=DEFAULT_TARGET_LUFS if target is None else target,
+                                 auto_target=target is None, output_subtype=self.app_settings.output_subtype_override)
+
+    # ------------------------------------------------------------------ loudness target
+    def _analyses(self) -> list[TrackAnalysis]:
+        return [t.analysis for t in self.tracks if t.analysis is not None]
+
+    def clean_target(self) -> float | None:
+        """The loudness the album reaches without audible limiting."""
+        return automatic_target(self._analyses(), self.settings.ceiling_dbtp, self.settings.keep_differences)
+
+    def _follow_album(self) -> bool:
+        """Bring the automatic target up to date. Returns True when it changed."""
+        target = self.clean_target() if self.settings.auto_target and not self.analyzing else None
+        if target is None or target == self.settings.target_lufs:
+            return False
+        self.settings.target_lufs = target
+        if self.has_results:
+            self.results_stale = True
+        return True
+
+    def level_offset(self, track: Track) -> float | None:
+        """How far below the loudest song this one stays, or None when the levels are evened out."""
+        if not self.settings.keep_differences or track.analysis is None:
+            return None
+        return level_offset(track.analysis, self._analyses())
+
+    def track_target(self, track: Track) -> float:
+        """The loudness this track is meant to have, without the changes made by ear."""
+        made = track.result is not None and track.result.ok
+        offset = track.result.level_offset_db if made else self.level_offset(track)
+        return round(self.settings.target_lufs + (offset or 0.0), 1)
+
+    def reference_lufs(self) -> float | None:
+        """Loudness of the chosen reference, None without a measurable one."""
+        if self.reference_spectrum() is None:
+            return None
+        track = self.reference_track()
+        value = track.analysis.measurements.lufs if track is not None else self.reference_file.lufs
+        return value if math.isfinite(value) else None
+
+    def reference_target(self) -> float | None:
+        """The target that comes closest to the reference without squashing the songs."""
+        value = self.reference_lufs()
+        return None if value is None else round(min(AUTO_TARGET_RANGE[1], max(TARGET_LUFS_RANGE[0], value)), 1)
 
     # ------------------------------------------------------------------ queries
     def track(self, uid: int) -> Track | None:
@@ -165,6 +241,16 @@ class Session(QObject):
             return None
         key = _norm(self.settings.eq_reference)
         return next((t for t in self.tracks if _norm(t.path) == key), None)
+
+    def reference_spectrum(self) -> SpectrumProfile | None:
+        """What the tone is matched to, from the album or from another file. None when matching is off."""
+        if not self.settings.eq_match or not self.settings.eq_reference:
+            return None
+        track = self.reference_track()
+        if track is not None:
+            return track.analysis.spectrum if track.analysis else None
+        other = self.reference_file
+        return other.spectrum if other is not None and other.path == self.settings.eq_reference else None
 
     # ------------------------------------------------------------------ tracks
     def add_paths(self, paths: list[str]) -> int:
@@ -220,13 +306,62 @@ class Session(QObject):
         if index < 0:
             return
         track = self.tracks.pop(index)
-        if self.reference_track() is None and self.settings.eq_reference == track.path:
-            self.settings.eq_reference = None
-            self.settingsChanged.emit()
+        if self.settings.eq_reference and _norm(self.settings.eq_reference) == _norm(track.path):
+            self._drop_reference()
+        retargeted = self._follow_album()
         self.tracksChanged.emit()
+        if retargeted:
+            self.settingsChanged.emit()
         if uid == self.selected_uid:
             neighbour = self.tracks[min(index, len(self.tracks) - 1)].uid if self.tracks else -1
             self.select(neighbour)
+
+    def _drop_reference(self) -> None:
+        if self.settings.eq_reference is None and not self.settings.eq_match:
+            return
+        if self.settings.eq_match and self.has_results:
+            self.results_stale = True
+        self.settings.eq_reference, self.settings.eq_match = None, False
+        self.settingsChanged.emit()
+
+    def use_reference_file(self, path: str) -> None:
+        """Match the tone to a song that isn't part of the album. It is read in the background."""
+        in_album = next((t for t in self.tracks if _norm(t.path) == _norm(path)), None)
+        if in_album is not None:
+            self.reference_loading = ""
+            self.update_settings(eq_match=True, eq_reference=in_album.path)
+            return
+        self.reference_loading = path
+        self.settingsChanged.emit()
+        relay = self._relay
+
+        def task() -> None:
+            found, error = None, ""
+            try:
+                found = read_reference(path)
+            except UnsupportedFileError as exc:
+                error = str(exc)
+            except MemoryError:
+                error = "There wasn't enough memory to read this file."
+            except Exception as exc:
+                error = f"This file couldn't be read. ({exc})"
+            relay.referenceRead.emit(path, found, error)
+
+        self._analysis_pool.start(task)
+
+    def _on_reference_read(self, path: str, found: tuple[SpectrumProfile, float] | None, error: str) -> None:
+        if path != self.reference_loading:
+            return                          # another reference was chosen meanwhile
+        self.reference_loading = ""
+        if found is None:
+            self.notice.emit("warn", f"“{Path(path).name}” can't be used as a reference. {error}")
+            self.settingsChanged.emit()
+            return
+        self.reference_file = ReferenceFile(path, *found)
+        if self.settings.eq_match and self.settings.eq_reference == path:
+            self.settingsChanged.emit()
+        else:
+            self.update_settings(eq_match=True, eq_reference=path)
 
     def _reset_run_state(self) -> None:
         """Forget the outcome of the previous run (a new album is starting)."""
@@ -242,9 +377,8 @@ class Session(QObject):
             return
         self.tracks.clear()
         self._reset_run_state()
-        if self.settings.eq_reference:
-            self.settings.eq_reference = None
-            self.settingsChanged.emit()
+        if self.reference_file is None or self.settings.eq_reference != self.reference_file.path:
+            self._drop_reference()          # a reference from outside the album stays for the next one
         self.tracksChanged.emit()
         self.select(-1)
 
@@ -276,6 +410,8 @@ class Session(QObject):
 
     # ------------------------------------------------------------------ settings
     def update_settings(self, **changes) -> None:
+        if "target_lufs" in changes:
+            changes.setdefault("auto_target", False)        # a target chosen by hand stays put
         changed = {k for k, v in changes.items() if getattr(self.settings, k) != v}
         if not changed:
             return
@@ -285,31 +421,37 @@ class Session(QObject):
             self.settings.eq_reference = (self.selected() or self.tracks[0]).path
         if changed & set(_OUTPUT_FIELDS) and self.has_results:
             self.results_stale = True
+        self._follow_album()
         self.settingsChanged.emit()
 
+    def set_save_report(self, on: bool) -> None:
+        if on != self.app_settings.save_report:
+            self.app_settings.save_report = on
+            self.settingsChanged.emit()
+
     def apply_preset(self, values: dict) -> None:
-        before = self.settings.preset_dict()
+        before = [getattr(self.settings, name) for name in _OUTPUT_FIELDS]
         self.settings.apply_preset(values)
         if self.settings.eq_match and not self.settings.eq_reference and self.tracks:
             self.settings.eq_reference = (self.selected() or self.tracks[0]).path
-        if self.settings.preset_dict() != before and self.has_results:
+        self._follow_album()
+        if [getattr(self.settings, name) for name in _OUTPUT_FIELDS] != before and self.has_results:
             self.results_stale = True
         self.settingsChanged.emit()
 
     def reset_settings(self) -> None:
-        defaults = MasteringSettings(target_lufs=self.app_settings.default_target_lufs,
-                                     output_subtype=self.app_settings.output_subtype_override)
+        defaults = self._default_settings()
+        if defaults.auto_target:
+            defaults.target_lufs = self.settings.target_lufs        # found again from the album
         self.update_settings(**{k: getattr(defaults, k) for k in (
-            "target_lufs", "ceiling_dbtp", "eq_match", "eq_strength", "even_spacing", "gap_s", "output_subtype")})
+            "target_lufs", "auto_target", "keep_differences", "ceiling_dbtp", "eq_match", "eq_strength", "even_spacing", "gap_s", "output_subtype")})
 
     # ------------------------------------------------------------------ suggested fixes
     def suggestions(self, track: Track) -> list[Suggestion]:
         if track.analysis is None:
             return []
-        found = suggest_fixes(track.analysis, self.settings.style, self.settings.target_lufs,
-                              self.settings.ceiling_dbtp)
-        reference = self.reference_track() if self.settings.eq_match else None
-        if reference is not None and reference is not track:
+        found = suggest_fixes(track.analysis, self.settings.target_lufs + (self.level_offset(track) or 0.0), self.settings.ceiling_dbtp)
+        if self.reference_spectrum() is not None and self.reference_track() is not track:
             found = [s for s in found if s.kind != TONE]     # tone matching already takes care of it
         return found
 
@@ -340,17 +482,6 @@ class Session(QObject):
         if self.accepted_fixes(track) != before and self.has_results:
             self.results_stale = True
         self.trackChanged.emit(uid)
-
-    def set_style(self, style: str) -> None:
-        """Remembered for the next albums: people tend to make one kind of music."""
-        if style == self.settings.style or self.busy:
-            return
-        before = [self.accepted_fixes(t) for t in self.tracks]
-        self.app_settings.music_style = style
-        self.settings.style = style
-        if any(before) and self.has_results:
-            self.results_stale = True
-        self.settingsChanged.emit()
 
     # ------------------------------------------------------------------ analysis
     def _start_analysis(self, track: Track) -> None:
@@ -393,7 +524,10 @@ class Session(QObject):
                 if meta.album and not self.settings.album:
                     self.settings.album = meta.album
                     self.settingsChanged.emit()
+        retargeted = self._follow_album()
         self.trackChanged.emit(uid)
+        if retargeted:
+            self.settingsChanged.emit()
         if not self.analyzing:
             self.busyChanged.emit(self.busy)
 
@@ -407,7 +541,7 @@ class Session(QObject):
         """Everything that shapes the exported files, to tell whether results are still current."""
         settings = tuple(getattr(self.settings, name) for name in _OUTPUT_FIELDS)
         tracks = tuple((t.uid, t.title, t.artist, t.track_number, self.accepted_fixes(t)) for t in self.tracks)
-        return settings, self.settings.style, tracks
+        return settings, tracks
 
     def start(self, dry_run: bool) -> bool:
         if not self.can_master:
@@ -415,31 +549,63 @@ class Session(QObject):
         self.aboutToStart.emit(dry_run)     # lets the player release files that are about to be replaced
         usable = [t for t in self.tracks if t.usable]
         total = len(usable)
-        jobs = [TrackJob(path=t.path, title=t.title, artist=t.artist, track_number=t.track_number,
-                         track_total=total, analysis=t.analysis, fixes=self.accepted_fixes(t)) for t in usable]
+        jobs = [TrackJob(path=t.path, title=t.title, artist=t.artist, track_number=t.track_number, track_total=total,
+                         analysis=t.analysis, fixes=self.accepted_fixes(t), adjustment=t.adjustment,
+                         level_offset_db=self.level_offset(t)) for t in usable]
         settings = self.settings.copy()
-        if settings.eq_match and self.reference_track() is None:
-            settings.eq_match = False
+        reference = self.reference_spectrum()
+        settings.eq_match = reference is not None
         if not dry_run:
             plan_outputs(jobs, settings)
-        reference = None
-        if settings.eq_match:
-            ref = self.reference_track()
-            reference = ref.analysis.spectrum if ref and ref.analysis else None
-            settings.eq_match = reference is not None
-        self._batch_uids = [t.uid for t in usable]
-        self._batch_jobs = jobs
+        self.batch_settings = settings
+        self._adjusting = False
+        self._launch(usable, [Recipe(job, settings, reference) for job in jobs], dry_run)
+        return True
+
+    def _launch(self, tracks: list[Track], recipes: list[Recipe], dry_run: bool) -> None:
+        self._batch_uids = [t.uid for t in tracks]
+        self._batch_recipes = recipes
         self._batch_snapshot = self._snapshot()
         self._stale_before_batch = self.results_stale
-        self.batch_settings = settings
-        for t in usable:
+        for t in tracks:
             t.status, t.progress, t.stage = "processing", 0.0, "Waiting to start"
         self._stage = "Starting"
         # Start first, so `busy` is already true for everything that reacts to the updates below.
-        self.runner.start(jobs, settings, dry_run, reference)
+        self.runner.start(recipes, dry_run)
         self.busyChanged.emit(True)
-        for t in usable:
+        for t in tracks:
             self.trackChanged.emit(t.uid)
+
+    # ------------------------------------------------------------------ adjustments after mastering
+    def can_adjust(self, track: Track | None) -> bool:
+        """True when the track has a mastered file that can be made again with an adjustment."""
+        if track is None or track.recipe is None or track.result is None or not track.result.output_path:
+            return False
+        # Never write over a file of the album, should a mastered file have been added to it.
+        return _norm(track.recipe.job.output_path) not in {_norm(t.path) for t in self.tracks}
+
+    def set_adjustment(self, uid: int, **changes: float) -> None:
+        track = self.track(uid)
+        if track is None or self.busy:
+            return
+        adjustment = replace(track.adjustment, **changes)
+        if adjustment != track.adjustment:
+            track.adjustment = adjustment
+            self.adjustmentChanged.emit(uid)
+
+    def unsaved_adjustments(self) -> list[Track]:
+        return [t for t in self.tracks if self.can_adjust(t) and t.adjustment != t.result.adjustment]
+
+    def apply_adjustments(self) -> bool:
+        """Make the adjusted tracks again from their originals. The rest of the album isn't touched."""
+        tracks = self.unsaved_adjustments()
+        if not tracks or self.busy or self.analyzing:
+            return False
+        self.aboutToStart.emit(False)
+        self._adjusting = True
+        self._launch(tracks, [replace(t.recipe, job=replace(t.recipe.job, adjustment=t.adjustment, title=t.title,
+                                                            artist=t.artist, track_number=t.track_number))
+                              for t in tracks], dry_run=False)
         return True
 
     def cancel(self) -> None:
@@ -457,7 +623,7 @@ class Session(QObject):
         if track is None:
             return
         track.progress, track.stage = 1.0, ""
-        if result is None:              # cancelled before it finished: back to the previous state
+        if result is None or (self._adjusting and result.error):    # stopped, or its previous file is still there
             previous = track.result
             if previous is None:
                 track.status = "waiting"
@@ -469,18 +635,23 @@ class Session(QObject):
             track.result = result
             track.status = "failed" if result.error else ("previewed" if result.dry_run else "done")
             track.error = result.error
+            if result.output_path:
+                track.recipe = self._batch_recipes[index]
         self.trackChanged.emit(track.uid)
 
     def _on_batch_progress(self, fraction: float) -> None:
         self.batchProgress.emit(fraction, self._stage)
 
     def _on_batch_finished(self, dry_run: bool, cancelled: bool) -> None:
+        if self._adjusting:
+            self._on_adjustments_finished(cancelled)
+            return
         results = [r for r in self.runner.results if r is not None]
         self.last_run_dry = dry_run
         changed_meanwhile = self._snapshot() != self._batch_snapshot
         self.results_stale = changed_meanwhile or (cancelled and self._stale_before_batch)
         if not dry_run:
-            saved = output_folders([j for j, r in zip(self._batch_jobs, self.runner.results) if r is not None and r.ok])
+            saved = output_folders([x.job for x, r in zip(self._batch_recipes, self.runner.results) if r is not None and r.ok])
             self.output_dirs = list(dict.fromkeys(saved + (self.output_dirs if cancelled else [])))
         if cancelled:
             summary = "Stopped. Tracks that were already finished are kept."
@@ -490,3 +661,15 @@ class Session(QObject):
         self.last_run_ok = not cancelled and all(r.ok for r in results)
         self.busyChanged.emit(False)
         self.batchFinished.emit(dry_run, cancelled, summary)
+
+    def _on_adjustments_finished(self, cancelled: bool) -> None:
+        """The album's own run state is left as it was: only some of its files were made again."""
+        failed = [(t.title, r.error) for t, r in zip(map(self.track, self._batch_uids), self.runner.results)
+                  if t is not None and r is not None and r.error]
+        changed = sum(1 for r in self.runner.results if r is not None and r.ok)
+        summary = adjustment_summary(changed, failed)
+        if cancelled:
+            summary = f"Stopped. {summary}".strip()
+        self.last_run_dry, self.last_run_ok, self.last_summary = False, not (cancelled or failed), summary
+        self.busyChanged.emit(False)
+        self.batchFinished.emit(False, cancelled, summary)

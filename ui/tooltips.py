@@ -14,8 +14,8 @@ TIPS: dict[str, tuple[str, str]] = {
     # --- Main actions ---------------------------------------------------------
     "master": (
         "Master My Album",
-        "Runs the whole mastering chain on every track: matches their volume to the streaming "
-        "standard, keeps peaks safe from distortion, evens out the silence between songs and saves "
+        "Runs the whole mastering chain on every track: brings them to the same "
+        "loudness, keeps peaks safe from distortion, evens out the silence between songs and saves "
         "new files in a “mastered” folder. Your original files are never modified.",
     ),
     "preview": (
@@ -51,10 +51,27 @@ TIPS: dict[str, tuple[str, str]] = {
     "target_lufs": (
         "Loudness target (LUFS)",
         "LUFS measures how loud a track feels on average, the way ears perceive it, not its "
-        "highest peak. Spotify, YouTube and most streaming services play music back at about "
-        "-14 LUFS (Apple Music uses a slightly quieter -16), so mastering to -14 means your album "
-        "plays as intended there. Lower numbers (-16, -18) are quieter and keep more dynamics; "
-        "higher numbers (-10, -9) are louder but more squashed.",
+        "highest peak. Streaming services play everything back at about the same level (around "
+        "-14 LUFS), but that is a playback level, not a goal for mastering: louder songs are "
+        "simply turned down there, while on Bandcamp, downloads and CDs a quiet album stays quiet. "
+        "Lower numbers (-16, -14) keep more dynamics; higher numbers (-10, -9) are louder but more squashed.",
+    ),
+    "auto_target": (
+        "Auto loudness",
+        "Finds the loudest level that every song of your album reaches with only gentle limiting, "
+        "between -14 and -9 LUFS, so your music holds up next to other releases and keeps its "
+        "punch. The song with the highest peaks sets the limit. Uncheck it to choose the target yourself.",
+    ),
+    "keep_differences": (
+        "Keep level differences between songs",
+        "Every song gets the same change of volume, so a calm intro stays quieter than the songs "
+        "around it, as in your mixes. The loudest song gets the loudness target. Leave it off when "
+        "your mixes were made at different volumes and should all feel equally loud.",
+    ),
+    "reference_loudness": (
+        "Loudness of the reference",
+        "Uses the loudness of your reference as the target for the album, up to -9 LUFS: beyond "
+        "that, the limiter would squash your songs. Click again to go back to the automatic loudness.",
     ),
     "ceiling": (
         "Peak ceiling (dBTP)",
@@ -90,13 +107,15 @@ TIPS: dict[str, tuple[str, str]] = {
     "eq_match": (
         "Tone matching (EQ)",
         "Gently adjusts the balance between bass, mids and treble of each track so it sounds "
-        "closer to a reference track you pick from the album. Corrections are small (3 dB at most) "
+        "closer to a reference track you pick. Corrections are small (3 dB at most) "
         "so every song keeps its own character.",
     ),
     "eq_reference": (
         "Reference track",
-        "The song whose tonal balance the others are nudged toward. Pick the one that sounds best "
-        "to you. The reference itself isn't changed.",
+        "The song whose tonal balance the others are nudged toward: a track of this album, or any "
+        "finished song you like (WAV, FLAC, MP3…). A song from outside the album is only listened "
+        "to: it's never changed, mastered or saved. While a reference is set, it replaces the "
+        "“Balance the tone” suggestion.",
     ),
     "eq_strength": (
         "Matching strength",
@@ -129,7 +148,7 @@ TIPS: dict[str, tuple[str, str]] = {
     "format": (
         "File format",
         "Bit depth and sample rate of the original file. The mastered file keeps exactly the same "
-        "format unless you choose a common bit depth in Advanced Settings.",
+        "format unless you choose a common bit depth in the Advanced mode settings.",
     ),
     "output_folder": (
         "Where mastered files go",
@@ -153,12 +172,6 @@ TIPS: dict[str, tuple[str, str]] = {
     "load_preset": ("Load Preset", "Applies settings saved earlier, or one of the built-in starting points."),
     "manage_presets": ("Manage Presets", "Rename or delete the presets you saved."),
     "builtin_preset": ("Built-in preset", "A ready-made starting point that comes with the app. It can't be renamed or deleted."),
-    "hardware_acceleration": (
-        "Hardware acceleration",
-        "Draws the waveform and analyzers with your graphics card (GPU), which keeps them smooth "
-        "at your screen's full refresh rate (120 Hz, 144 Hz and up) even on long files. Turn it off "
-        "if graphics flicker or look corrupted: drawing then uses the processor instead.",
-    ),
     "reset_settings": ("Reset to defaults", "Puts every mastering setting back to the recommended defaults."),
 
     # --- Suggested fixes --------------------------------------------------------------
@@ -168,20 +181,47 @@ TIPS: dict[str, tuple[str, str]] = {
         "polished. Nothing is applied unless you accept it, and your ears have the last word: use "
         "Listen to hear each fix before you decide.",
     ),
-    "music_style": (
-        "Music style",
-        "Each style has its own usual balance between bass, mids and highs, and its own stereo width. "
-        "The tone and width suggestions compare your track with the style chosen here. It's remembered for your next albums.",
-    ),
     "fix_listen": (
         "Listen",
         "Plays the track with only this fix, starting where it's easy to hear. Both versions play at "
         "equal volume, so you judge the sound and not the loudness. No file is saved.",
     ),
     "fix_compare": ("With or without the fix", "Switches instantly while the music keeps playing. Press A to switch without the mouse."),
+    "fix_details": ("Details", "Shows or hides what was found, what the fix does and the Listen button."),
     "fix_apply": ("Apply", "Uses this fix the next time you master this track. Your original file isn't changed."),
     "fix_ignore": ("Ignore", "Leaves this aspect of the track as it is."),
     "fix_undo": ("Undo", "Goes back to undecided: the fix isn't applied unless you accept it."),
+
+    # --- Adjustments after mastering ---------------------------------------------------
+    "adjust": (
+        "Adjust this track",
+        "Mastering gives every song the same measured loudness, but your ears have the last word: a "
+        "dense song can still feel louder than a sparse one. Change a song here, listen, then apply. "
+        "Only the songs you changed are made again, always from your originals, so quality is never lost.",
+    ),
+    "adjust_volume": (
+        "Volume",
+        "Makes this song quieter or louder than the album target. Peaks stay under the ceiling. If a "
+        "song stands out, turning it down usually sounds better than turning the others up.",
+    ),
+    "adjust_bass": ("Bass", "Turns the low end (below about 150 Hz) up or down. The song's overall loudness stays the same."),
+    "adjust_treble": ("Treble", "Turns the highs (above about 5 kHz) up or down. The song's overall loudness stays the same."),
+    "adjust_listen": (
+        "Listen",
+        "Plays the song with your changes. Nothing is saved. You can keep moving the sliders while it plays.",
+    ),
+    "adjust_compare": ("Current or adjusted", "Switches between the mastered file as it is now and your adjusted version."),
+    "adjust_apply": (
+        "Apply",
+        "Saves the changes: every song you adjusted replaces its file in the mastered folder. The other "
+        "songs and your originals aren't touched.",
+    ),
+    "adjust_reset": ("Reset", "Puts the sliders of this song back to zero. Click Apply to save it that way."),
+    "save_report": (
+        "Report in the mastered folder",
+        "Saves a PDF beside your mastered songs, with the measurements and what changed in each one. It's "
+        "replaced every time you master or adjust the album. Previews don't save anything.",
+    ),
 
     # --- Views ---------------------------------------------------------------------
     "waveform": (
@@ -220,7 +260,6 @@ TIPS: dict[str, tuple[str, str]] = {
         "Saves a summary of every track (loudness, gain, peaks, clipping, format) as a CSV "
         "spreadsheet or a PDF, for your records or for a distributor.",
     ),
-    "player": ("Player", "Listen to the original and the mastered version of the selected track."),
     "play": ("Play / Pause", "Plays the selected track (space bar)."),
     "stop": ("Stop", "Stops playback and goes back to the start."),
     "ab_toggle": (
@@ -258,12 +297,15 @@ TIPS: dict[str, tuple[str, str]] = {
 
 # Built-in preset name (ui.presets.BUILT_IN) -> when to use it
 PRESET_TIPS: dict[str, str] = {
-    "Streaming Standard (-14 LUFS)":
-        "For Spotify, YouTube, Tidal and Amazon Music, which play every song at -14 LUFS. Louder "
-        "masters are simply turned down there, so this keeps the most punch at the same volume.",
+    "Automatic Loudness (recommended)":
+        "As loud as your songs get with only gentle limiting, between -14 and -9 LUFS. A good "
+        "choice for releasing the same files everywhere.",
+    "Streaming Playback Level (-14 LUFS)":
+        "The level at which Spotify, YouTube and others play music back. It keeps a lot of punch, "
+        "but sounds quiet next to other music on Bandcamp, in downloads and on CDs.",
     "Rock, Pop & Electronic (-11 LUFS)":
         "For dense, energetic music played outside streaming services (downloads, CDs, your own "
-        "player). Clearly louder than the streaming standard while the limiter stays gentle.",
+        "player). Clearly louder than streaming playback while the limiter stays gentle.",
     "Bandcamp & SoundCloud (-10 LUFS)":
         "For sites that don't even out volume between songs, so your music holds up next to loud "
         "releases. About as loud as this app goes cleanly: very dynamic songs may stop a little short.",
@@ -271,8 +313,8 @@ PRESET_TIPS: dict[str, str] = {
         "Apple Music plays songs at -16 LUFS. Also a good fit for acoustic, jazz or classical "
         "albums, where quiet and loud passages should stay far apart.",
     "Continuous Mix (-14 LUFS, no gaps)":
-        "For DJ mixes, live sets and albums where songs flow into each other: volume is matched to "
-        "the streaming standard, and the silence between tracks is left exactly as it is.",
+        "For DJ mixes, live sets and albums where songs flow into each other: every part is "
+        "brought to -14 LUFS, and the silence between tracks is left exactly as it is.",
 }
 
 
@@ -314,18 +356,20 @@ RESULT_COLUMN_TIPS = {
 BASICS: list[tuple[str, list[str]]] = [
     ("What mastering does", [
         "Mastering is the last step before release. It makes the songs of an album sound like they "
-        "belong together, at a volume that suits streaming services, with no distortion.",
+        "belong together, at a volume that holds up next to other music, with no distortion.",
         "This app does the technical part automatically: matching loudness, keeping peaks safe, "
         "optionally balancing tone, and evening out the silence between songs.",
     ]),
     ("Loudness and LUFS", [TIPS["target_lufs"][1],
         "Tracks mastered to the same LUFS feel equally loud, which is why an album sounds "
-        "consistent after mastering even when the songs started out very different."]),
+        "consistent after mastering even when the songs started out very different.",
+        TIPS["auto_target"][1], TIPS["keep_differences"][1]]),
     ("True peak and the limiter", [TIPS["ceiling"][1], TIPS["limiter"][1]]),
     ("Clipping", [TIPS["clipping"][1]]),
     ("Tone matching", [TIPS["eq_match"][1], TIPS["eq_reference"][1]]),
-    ("Suggested fixes", [TIPS["suggestions"][1], TIPS["music_style"][1], TIPS["fix_listen"][1]]),
+    ("Suggested fixes", [TIPS["suggestions"][1], TIPS["fix_listen"][1]]),
     ("Gaps between songs", [TIPS["even_spacing"][1], TIPS["gap"][1]]),
+    ("Adjusting a song by ear", [TIPS["adjust"][1], TIPS["adjust_volume"][1]]),
     ("Bit depth, sample rate and dithering", [
         "Bit depth sets how finely each sample's level is stored (16-bit for CD, 24-bit for studio "
         "work, 32-bit float for maximum headroom). " + TIPS["sample_rate"][1],
@@ -336,7 +380,6 @@ BASICS: list[tuple[str, list[str]]] = [
         "Listen on the speakers or headphones you know best, at a comfortable volume, and switch "
         "between Original and Mastered at the same point in the song."]),
     ("Presets", [TIPS["presets"][1]]),
-    ("Hardware acceleration", [TIPS["hardware_acceleration"][1]]),
 ]
 
 
@@ -351,7 +394,7 @@ ONBOARDING: list[tuple[str, str, str, str]] = [
      "rates works: each file keeps its own format.",
      "ph.upload-simple"),
     ("Step 2", "Click Master My Album",
-     "That's it. Volume is matched to the streaming standard (-14 LUFS), peaks are kept safe "
+     "That's it. Your songs are brought to the same volume, peaks are kept safe "
      "(-1 dBTP) and gaps are evened out. New files are saved in a “mastered” folder, "
      "and your originals are never modified.",
      "ph.check-circle"),

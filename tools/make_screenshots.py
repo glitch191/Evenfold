@@ -4,7 +4,6 @@ Masters the deterministic test album in a temp folder, then grabs the window in
 Simple mode (the clipped track selected) and in Advanced mode (first track,
 Mastered version, around 0:10 and playing when there is a sound card).
 
-The plots are drawn in software: QWidget.grab() can't capture OpenGL plots.
 Uses throwaway settings (an INI file in the temp folder), so it never touches
 the settings of an installed copy.
 
@@ -21,7 +20,6 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt
-from PySide6.QtGui import QSurfaceFormat
 from PySide6.QtWidgets import QApplication
 
 from tests.make_test_album import write_album
@@ -59,10 +57,6 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     width, height = (int(v) for v in args.size.split("x"))
 
-    surface = QSurfaceFormat()
-    surface.setSwapInterval(1)
-    QSurfaceFormat.setDefaultFormat(surface)
-    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv[:1])
     app.setApplicationName("EvenfoldScreenshots")
 
@@ -76,11 +70,10 @@ def main() -> int:
     try:
         settings = AppSettings(QSettings(str(temp / "settings.ini"), QSettings.Format.IniFormat))
         settings.onboarding_done = True
-        configure_pyqtgraph(False)
-        window = MainWindow(settings, False)
+        configure_pyqtgraph()
+        window = MainWindow(settings)
         window.resize(width, height)
         window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
-        window.statusBar().hide()         # its "Software rendering" label would be misleading in the README
         window.show()
         window.clock.attach(window)
         pump(app, 0.5)
@@ -107,6 +100,8 @@ def main() -> int:
         session.select(session.tracks[SIMPLE_TRACK].uid)
         shot("simple-mode")
 
+        session.settings.output_dir = None          # don't show this computer's temporary folder
+        window.advanced.settings_card.refresh()
         window.set_mode("advanced", save=False)
         session.select(session.tracks[ADVANCED_TRACK].uid)
         engine = window.engine

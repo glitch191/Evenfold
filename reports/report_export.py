@@ -7,6 +7,7 @@ import csv
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -39,7 +40,7 @@ COLUMNS = (
     "Track", "Title", "Source file", "Format", "Output format",
     "Loudness before (LUFS)", "Loudness after (LUFS)", "Gain (dB)",
     "True peak before (dBTP)", "True peak after (dBTP)", "Limiting (dB)",
-    "Clipping in source", "Fixes", "Tone matching", "Result", "Details", "Output file",
+    "Clipping in source", "Fixes", "Tone matching", "Adjustments", "Result", "Details", "Output file",
 )
 
 
@@ -67,6 +68,7 @@ def _row(entry: ReportEntry) -> dict[str, str]:
         "Clipping in source": ("Yes" if entry.clipping.clipped else "No") if entry.clipping else "",
         "Fixes": " ".join(r.fixes) if r else "",
         "Tone matching": ", ".join(b.description for b in r.eq_bands) if r and r.eq_bands else "",
+        "Adjustments": r.adjustment.description if r else "",
         "Result": "",
         "Details": "",
         "Output file": (r.output_path or "Preview only, not saved") if r else "",
@@ -89,7 +91,8 @@ def settings_lines(settings: MasteringSettings) -> list[str]:
     output = "each file keeps its own bit depth and sample rate" if not settings.output_subtype else \
         f"all files converted to {SUBTYPES[settings.output_subtype][0]} (dithered when reduced), sample rates kept"
     lines = [
-        f"Loudness target {settings.target_lufs:g} LUFS, true-peak ceiling {settings.ceiling_dbtp:g} dBTP",
+        "Level differences between songs: " + ("kept as in the mixes" if settings.keep_differences else "evened out"),
+        f"Loudness target {settings.target_lufs:g} LUFS{' (chosen for this album)' if settings.auto_target else ''}, true-peak ceiling {settings.ceiling_dbtp:g} dBTP",
         f"Tone matching: {'on, reference ' + Path(settings.eq_reference).stem + f', strength {settings.eq_strength:.0%}' if settings.eq_match and settings.eq_reference else 'off'}",
         f"Track spacing: {f'{settings.gap_s:g} s between tracks' if settings.even_spacing else 'left as is'}",
         f"Output: {output}",
@@ -161,7 +164,7 @@ def export_pdf(path: str | Path, entries: list[ReportEntry], settings: Mastering
     pdf.use_font(9, color="muted")
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
     artist = f"{settings.album_artist} \u00b7 " if settings.album_artist else ""
-    pdf.cell(0, 5, t(f"{artist}{len(entries)} tracks \u00b7 generated {stamp}"), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.cell(0, 5, t(f"{artist}{len(entries)} track{'s' if len(entries) != 1 else ''} \u00b7 generated {stamp}"), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(3)
     if summary:
         pdf.use_font(11, bold=True, color="accent")
@@ -192,7 +195,8 @@ def export_pdf(path: str | Path, entries: list[ReportEntry], settings: Mastering
                  row["Clipping in source"], row["Result"])
         colors = ["ink", "ink", "muted", "muted", "ink", "muted", "muted", "muted",
                   "bad" if row["Clipping in source"] == "Yes" else "muted", "ink"]
-        if after and abs(float(after) - settings.target_lufs) > 1.0:
+        intended = entry.result.intended_offset_db if entry.result else 0.0
+        if after and abs(float(after) - settings.target_lufs - intended) > 1.0:
             colors[4] = "warn"
         if pdf.get_y() > pdf.h - 30:
             pdf.add_page()
@@ -222,5 +226,28 @@ def export_pdf(path: str | Path, entries: list[ReportEntry], settings: Mastering
             pdf.multi_cell(0, 4.6, t(row["Details"]), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         if row["Output file"]:
             pdf.use_font(8, color="faint")
-            pdf.multi_cell(0, 4.4, t(row["Output file"]), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+            # The name only: a report that is passed on shouldn't reveal the folders of this computer.
+            pdf.multi_cell(0, 4.4, t(Path(row["Output file"]).name), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.output(str(path))
+
+
+def report_name(album: str) -> str:
+    """File name of an album's report, without the characters Windows refuses."""
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", album).strip(" .")
+    return f"{safe or 'Album'} - mastering report.pdf"
+
+
+def save_album_report(folders: list[str], entries: list[ReportEntry], settings: MasteringSettings, summary: str,
+                      stale: bool = False) -> list[str]:
+    """Write the report beside the mastered files, in place of the previous one. Returns the saved paths."""
+    saved = []
+    for folder in folders:
+        path = Path(folder) / report_name(settings.album)
+        partial = path.with_name(f".{path.stem}.partial.pdf")
+        try:
+            export_pdf(partial, entries, settings, summary, stale)
+            os.replace(partial, path)
+        finally:
+            partial.unlink(missing_ok=True)
+        saved.append(str(path))
+    return saved

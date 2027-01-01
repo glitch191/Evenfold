@@ -17,6 +17,7 @@ from PySide6.QtCore import QSettings  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from tests.make_test_album import ALBUM, synth  # noqa: E402
+from ui import theme  # noqa: E402
 
 
 def _pump(app, seconds: float) -> None:
@@ -48,7 +49,7 @@ def env(tmp_path_factory):
 
     app = QApplication.instance() or QApplication([])
     theme.apply(app)
-    configure_pyqtgraph(False)
+    configure_pyqtgraph()
     root = tmp_path_factory.mktemp("ui")
     album = root / "album"
     album.mkdir()
@@ -58,7 +59,7 @@ def env(tmp_path_factory):
                  subtype=spec.subtype)
     settings = AppSettings(QSettings(str(root / "settings.ini"), QSettings.Format.IniFormat))
     settings.onboarding_done = True
-    window = MainWindow(settings, False)
+    window = MainWindow(settings)
     window.show()
     session = window.session
     session.add_paths([str(album)])
@@ -234,7 +235,7 @@ def test_built_in_presets_are_complete_and_explained(env):
     _app, window, _root = env
     assert set(PRESET_TIPS) == set(BUILT_IN)
     assert all("even_spacing" in values for values in BUILT_IN.values())
-    assert any(values["target_lufs"] == LOUDER_PRESET_LUFS for values in BUILT_IN.values())
+    assert any(values.get("target_lufs") == LOUDER_PRESET_LUFS for values in BUILT_IN.values())
     session = window.session
     before = session.settings.copy()
     try:
@@ -250,31 +251,52 @@ def test_built_in_presets_are_complete_and_explained(env):
 def test_mouse_wheel_scrolls_the_side_column_without_changing_settings(env):
     from PySide6.QtCore import QPoint, QPointF, Qt
     from PySide6.QtGui import QWheelEvent
-    from PySide6.QtWidgets import QScrollArea
 
     app, window, _root = env
     window.set_mode("advanced", save=False)
-    panel = window.advanced.settings_panel
-    panel.set_expanded(True)
-    window.resize(1280, 700)          # short enough for the column to scroll
-    _pump(app, 0.3)
-    scroll = next(w for w in window.advanced.findChildren(QScrollArea) if w.widget().isAncestorOf(panel))
-    bar = scroll.verticalScrollBar()
-    bar.setValue(bar.maximum() // 2)
-    controls = (panel.target, panel.ceiling, panel.gap, panel.strength, panel.reference, panel.depth,
-                window.advanced.player.volume)
-    before = [c.value() if hasattr(c, "value") else c.currentIndex() for c in controls]
-    start = bar.value()
-    for control in controls:
-        centre = QPointF(control.rect().center())
-        event = QWheelEvent(centre, QPointF(control.mapToGlobal(centre.toPoint())), QPoint(0, 0), QPoint(0, -120),
-                            Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
-        app.sendEvent(control, event)
-    after = [c.value() if hasattr(c, "value") else c.currentIndex() for c in controls]
-    assert after == before
-    assert bar.value() > start              # the wheel scrolled the column instead
-    panel.set_expanded(False)
+    settings, side = window.advanced.settings_card, window.advanced.side
+    window.resize(1640, 720)
+    settings.setMinimumHeight(700)    # taller than either column, so both have to scroll
+    controls = (settings.target, settings.ceiling, settings.gap, settings.depth, window.advanced.suggestions.reference)
+    for width, column in ((theme.SIDE_PANEL_WIDTH, 0), (theme.TWO_COLUMNS_WIDTH, 1)):       # folded, then side by side
+        window.advanced.main_split.setSizes([360, 1608 - 360 - width, width])
+        _pump(app, 0.3)
+        bar = side.scrolls[column].verticalScrollBar()
+        if column:
+            controls = controls[:4]
+        assert bar.maximum() > 0
+        bar.setValue(0)
+        before = [c.value() if hasattr(c, "value") else c.currentIndex() for c in controls]
+        start = bar.value()
+        for control in controls:
+            centre = QPointF(control.rect().center())
+            event = QWheelEvent(centre, QPointF(control.mapToGlobal(centre.toPoint())), QPoint(0, 0), QPoint(0, -120),
+                                Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+            app.sendEvent(control, event)
+        after = [c.value() if hasattr(c, "value") else c.currentIndex() for c in controls]
+        assert after == before
+        assert bar.value() > start              # the wheel scrolled the column instead
+    settings.setMinimumHeight(0)
     window.set_mode("simple", save=False)
+
+
+def test_controls_use_two_columns_when_there_is_room(env):
+    app, window, _root = env
+    for mode, view in (("simple", window.simple), ("advanced", window.advanced)):
+        window.set_mode(mode, save=False)
+        window.resize(1920, 1010)
+        if mode == "advanced":
+            view.main_split.setSizes([424, 760, theme.TWO_COLUMNS_WIDTH])
+        _pump(app, 0.3)
+        first, second = view.side.scrolls
+        assert not second.isHidden() and all(second.isAncestorOf(w) for w in view.side._second)
+        assert view.master.isVisible() and view.suggestions.isVisible()
+        assert view.side._second[0].y() == 0                # starts at the top of its column
+    window.set_mode("simple", save=False)
+    window.resize(1280, 720)
+    _pump(app, 0.3)
+    first, second = window.simple.side.scrolls
+    assert second.isHidden() and all(first.isAncestorOf(w) for w in window.simple.side._second)
 
 
 def test_suggested_fix_is_opt_in_and_can_be_auditioned(env):
@@ -327,11 +349,209 @@ def test_suggested_fix_is_opt_in_and_can_be_auditioned(env):
         s.trackChanged.emit(track.uid)
 
 
-def test_music_style_is_remembered(env):
-    _app, window, _root = env
+def test_reference_from_outside_the_album(env):
+    import numpy as np
+    import soundfile as sf
+
+    app, window, root = env
     s = window.session
-    before = s.settings.style
-    s.set_style("electronic")
-    assert s.app_settings.music_style == "electronic"
-    assert window.advanced.suggestions.style_choice.currentData() == "electronic"
-    s.set_style(before)
+    pickers = (window.simple.suggestions.reference, window.advanced.suggestions.reference)
+    song = root / "Favourite Song.flac"
+    sf.write(str(song), np.random.default_rng(2).standard_normal((44100 * 3, 2)) * 0.1, 44100)
+    notices = []
+    s.notice.connect(lambda _level, text: notices.append(text))
+    count = len(s.tracks)
+    try:
+        s.use_reference_file(str(song))
+        assert all("Reading" in p.currentText() for p in pickers)
+        _wait(app, lambda: not s.reference_loading)
+        assert s.settings.eq_match and s.reference_spectrum() is s.reference_file.spectrum
+        assert all(p.currentText() == "Favourite Song" for p in pickers)
+        assert len(s.tracks) == count                       # it isn't mastered with the album
+        assert not any(x.kind == "tone" for t in s.tracks for x in s.suggestions(t))
+        s.start(dry_run=True)
+        _wait(app, lambda: not s.busy)
+        assert s.batch_settings.eq_match and s.batch_settings.eq_reference == str(song)
+        assert any("Favourite Song" in line for t in s.tracks for line in t.result.description.details)
+
+        (root / "broken.mp3").write_text("not audio")       # a bad file keeps the current reference
+        s.use_reference_file(str(root / "broken.mp3"))
+        _wait(app, lambda: not s.reference_loading)
+        assert "broken.mp3" in notices[-1] and pickers[0].currentText() == "Favourite Song"
+
+        s.use_reference_file(s.tracks[1].path)              # a track of the album is used as such
+        assert s.reference_track() is s.tracks[1] and not s.reference_loading
+        s.update_settings(eq_match=False)
+        assert s.reference_spectrum() is None and all(p.currentText() == "None" for p in pickers)
+    finally:
+        s.reference_file = None
+        s.update_settings(eq_match=False, eq_reference=None)
+
+
+def test_one_suggestion_is_open_at_a_time(env):
+    from audio.fixes import GLUE, LOW_END, WARMTH, Suggestion
+
+    app, window, _root = env
+    s, view = window.session, window.simple
+    track = s.tracks[0]
+    s.select(track.uid)
+    found = [Suggestion(kind, kind, "p", "a", 1.0) for kind in (LOW_END, GLUE, WARMTH)]
+    s.suggestions = lambda t: found if t is track else []
+    card = view.suggestions
+
+    def opened():
+        return [b.suggestion.kind for b in card.boxes if not b.details.isHidden()]
+
+    try:
+        s.trackChanged.emit(track.uid)
+        assert opened() == [LOW_END]                        # the first one to decide
+        card.boxes[2].title.click()
+        assert opened() == [WARMTH]
+        card.boxes[2].title.click()
+        assert opened() == []
+        s.choose_fix(track.uid, GLUE, "ignored")
+        card.boxes[0]._choose("accepted")
+        assert opened() == [WARMTH]                         # moves on to the next undecided one
+    finally:
+        del s.suggestions
+        track.fix_choices.clear()
+        s.trackChanged.emit(track.uid)
+
+
+def test_waveform_image_matches_the_envelope_and_is_fast(env):
+    import numpy as np
+
+    from ui.visualizers import _EnvelopeItem
+
+    n, width, height = 20000, 1600, 400
+    item = _EnvelopeItem("after")
+    level = np.full(n, 0.5, np.float32)
+    level[n // 2:] = 0.25
+    item.set_data(np.arange(n) / 100, level, -level, level / 2)
+    render = (width, height, width / 200, -height / 2, 0.0, height / 2)
+    started = time.perf_counter()
+    image = item._render(*render)
+    assert time.perf_counter() - started < 0.2              # drawing a path took about 0.5 s
+    alpha = [image.pixelColor(400, y).alphaF() for y in (90, 110, 199, 290, 310)]
+    assert alpha == pytest.approx([0, 0.45, 1 - 0.55 * 0.05, 0.45, 0], abs=0.01)
+    assert image.pixelColor(1200, 140).alphaF() == 0 and image.pixelColor(1200, 160).alphaF() == pytest.approx(0.45, abs=0.01)
+    zoomed = item._render(width, height, width * 5, -height / 2, -100 * width * 5.0, height / 2)     # few bins on screen
+    assert zoomed.pixelColor(800, 160).alphaF() == pytest.approx(0.45, abs=0.02)
+
+
+def test_adjusting_a_mastered_track(env):
+    from pathlib import Path
+
+    from audio.processing import TrackAdjustment
+
+    app, window, root = env
+    s, engine = window.session, window.engine
+    first, other = s.tracks[0], s.tracks[1]
+    s.select(first.uid)
+    report = root / "out" / "Album - mastering report.pdf"
+    report.unlink(missing_ok=True)
+    originals = [Path(t.path).read_bytes() for t in s.tracks]
+    s.start(dry_run=True)                                   # a preview saves nothing, so there is nothing to adjust
+    _wait(app, lambda: not s.busy)
+    card = window.simple.adjust
+    assert not report.exists() and card.controls.isHidden() and not card.hint.isHidden()
+
+    s.start(dry_run=False)
+    _wait(app, lambda: not s.busy)
+    _wait(app, lambda: engine.ready and engine.has_mastered())
+    assert report.read_bytes().startswith(b"%PDF")
+    assert not card.controls.isHidden() and not card.apply.isEnabled()
+    loudness, untouched = first.result.after.lufs, Path(other.result.output_path).read_bytes()
+    other_result, stale = other.result, s.results_stale
+    try:
+        original, mastered = engine._source.original, engine._source.mastered
+        card.sliders["volume_db"].setValue(-4)
+        assert first.adjustment == TrackAdjustment(volume_db=-2.0) and card.apply.isEnabled()
+        assert window.advanced.adjust.sliders["volume_db"].value() == -4        # both modes show the same
+        card.listen.click()
+        _wait(app, lambda: engine.audition_ready)
+        src = engine._source
+        assert src.original is mastered and src.mastered is not mastered        # current against adjusted
+        assert (src.gain_original, src.gain_mastered) == (1.0, 1.0)             # at their real volume
+        rendered = src.mastered
+        card.sliders["volume_db"].setValue(-6)
+        assert src.gain_mastered == pytest.approx(10 ** (-1 / 20))              # heard at once...
+        _wait(app, lambda: src.mastered is not rendered)
+        assert src.gain_mastered == 1.0                                         # ...then rendered exactly
+        card.listen.click()
+        assert src.original is original and src.mastered is mastered and engine.audition is None
+
+        before = report.read_bytes()
+        card.apply.click()
+        _wait(app, lambda: not s.busy)
+        assert first.result.after.lufs == pytest.approx(loudness - 3.0, abs=0.15)
+        assert other.result is other_result and Path(other.result.output_path).read_bytes() == untouched
+        assert [Path(t.path).read_bytes() for t in s.tracks] == originals
+        assert report.read_bytes() != before and s.results_stale == stale
+        assert s.last_summary.startswith("1 track adjusted") and not card.apply.isEnabled()
+
+        # A file that can't be replaced keeps its previous version, and the adjustment can be tried again.
+        good, output = first.result, Path(first.result.output_path)
+        card.sliders["volume_db"].setValue(0)
+        _wait(app, lambda: engine.ready and engine.has_mastered())
+        first.recipe.job.output_path = str(root / "settings.ini" / "x.wav")     # its folder is a file
+        s.apply_adjustments()
+        _wait(app, lambda: not s.busy)
+        assert first.result is good and first.status == "done" and not s.last_run_ok and output.exists()
+        assert "keeps its previous version" in s.last_summary and card.apply.isEnabled()
+
+        window.act_save_report.trigger()                    # turned off from the menu
+        assert not s.app_settings.save_report and not window.advanced.settings_card.report.isChecked()
+        report.unlink()
+        s.start(dry_run=False)
+        _wait(app, lambda: not s.busy)
+        assert not report.exists() and first.result.after.lufs == pytest.approx(loudness, abs=0.1)
+    finally:
+        s.set_save_report(True)
+        first.adjustment = TrackAdjustment()
+
+
+def test_target_follows_the_album_unless_set_by_hand(env):
+    from audio.loudness import automatic_target
+    from ui.presets import BUILT_IN
+
+    _app, window, _root = env
+    s, card = window.session, window.advanced.settings_card
+    before = s.settings.copy()
+    try:
+        s.update_settings(auto_target=True, keep_differences=False)
+        found = automatic_target([t.analysis for t in s.tracks], s.settings.ceiling_dbtp)
+        assert s.settings.target_lufs == found == card.target.value() and not card.target.isEnabled()
+        s.update_settings(target_lufs=-12.5)
+        assert not s.settings.auto_target and card.target.isEnabled() and not card.auto.isChecked()
+        s.apply_preset(BUILT_IN["Automatic Loudness (recommended)"])
+        assert s.settings.target_lufs == found
+        s.apply_preset({"target_lufs": -16.0})          # a preset saved by an earlier version
+        assert not s.settings.auto_target and s.settings.target_lufs == -16.0
+
+        s.update_settings(keep_differences=True)
+        targets = [s.track_target(t) for t in s.tracks if t.result is None or t.result.level_offset_db is not None]
+        offsets = [s.level_offset(t) for t in s.tracks]
+        assert max(offsets) == 0.0 > min(offsets) and all(t <= -16.0 for t in targets)
+
+        reference = min(s.tracks, key=lambda t: abs(t.analysis.measurements.lufs + 14.0))
+        s.update_settings(eq_match=True, eq_reference=reference.path)
+        suggestions = window.simple.suggestions if hasattr(window.simple, "suggestions") else window.advanced.suggestions
+        suggestions._on_aim()
+        assert s.settings.target_lufs == s.reference_target() and not s.settings.auto_target
+        suggestions._on_aim()
+        assert s.settings.auto_target
+    finally:
+        s.apply_preset(before.preset_dict())
+        s.results_stale = False
+
+
+def test_default_target_is_automatic_until_one_is_chosen(tmp_path):
+    from ui.settings import AppSettings
+
+    settings = AppSettings(QSettings(str(tmp_path / "s.ini"), QSettings.Format.IniFormat))
+    assert settings.default_target_lufs is None
+    settings.default_target_lufs = -12.0
+    assert settings.default_target_lufs == -12.0
+    settings.default_target_lufs = None
+    assert settings.default_target_lufs is None

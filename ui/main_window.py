@@ -27,7 +27,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from reports.report_export import ReportEntry, export_csv, export_pdf
+from audio.summary import batch_summary
+from reports.report_export import ReportEntry, export_csv, export_pdf, report_name, save_album_report
 
 from . import theme
 from .advanced_view import AdvancedView
@@ -38,7 +39,7 @@ from .session import Session
 from .settings import AppSettings
 from .simple_view import SimpleView
 from .tooltips import tip
-from .visualizers import RenderClock, ThemedPlot
+from .visualizers import RenderClock
 from .playback import PlaybackEngine
 from .widgets import BIT_DEPTH_LABELS, SegmentedControl, button, wav_paths_from_mime
 
@@ -47,14 +48,13 @@ PANEL_ACTIONS = (("waveform", "Toggle Waveform View"), ("spectrum", "Toggle Spec
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, app_settings: AppSettings, hardware_acceleration: bool) -> None:
+    def __init__(self, app_settings: AppSettings) -> None:
         super().__init__()
         self.app_settings = app_settings
         self.session = Session(app_settings, self)
         self.presets = PresetStore()
         self.clock = RenderClock(self)
         self.engine = PlaybackEngine(self)
-        self._hardware = hardware_acceleration
         self._was_maximized = True
 
         self.setWindowTitle(theme.APP_NAME)
@@ -70,7 +70,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._build_header())
         self.stack = QStackedWidget()
         self.simple = SimpleView(self.session, self.engine, app_settings)
-        self.advanced = AdvancedView(self.session, self.engine, app_settings, hardware_acceleration)
+        self.advanced = AdvancedView(self.session, self.engine, app_settings)
         self.stack.addWidget(self.simple)
         self.stack.addWidget(self.advanced)
         layout.addWidget(self.stack, 1)
@@ -81,12 +81,11 @@ class MainWindow(QMainWindow):
             view.filesDropped.connect(self.session.add_paths)
             view.openOutputRequested.connect(self.open_output_folder)
         self.advanced.exportReportRequested.connect(self.export_report)
-        panel = self.advanced.settings_panel
-        panel.hardwareToggled.connect(self.set_hardware_acceleration)
+        panel = self.advanced.settings_card
         panel.savePresetRequested.connect(self.save_preset)
         panel.loadPresetRequested.connect(self.load_preset)
 
-        self._build_status_bar()
+        self.statusBar().setSizeGripEnabled(False)
         self._build_menus()
 
         s = self.session
@@ -101,7 +100,6 @@ class MainWindow(QMainWindow):
         s.selectionChanged.connect(lambda _uid: self._sync_menus())
         self.engine.stateChanged.connect(self._on_playback_state)
         self.clock.tick.connect(self._on_frame)
-        self.clock.rateChanged.connect(lambda _rate: self._update_render_label())
 
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, self._space)
         QShortcut(QKeySequence(Qt.Key.Key_A), self, self._switch_version)
@@ -142,14 +140,6 @@ class MainWindow(QMainWindow):
         h.addWidget(basics)
         h.addWidget(help_button)
         return bar
-
-    def _build_status_bar(self) -> None:
-        bar = self.statusBar()
-        bar.setSizeGripEnabled(False)
-        self.render_label = QLabel()
-        self.render_label.setToolTip(tip("hardware_acceleration"))
-        bar.addPermanentWidget(self.render_label)
-        self._update_render_label()
 
     def _action(self, menu: QMenu, text: str, slot, shortcut=None, icon_name: str | None = None,
                 tip_key: str | None = None, checkable: bool = False) -> QAction:
@@ -217,10 +207,7 @@ class MainWindow(QMainWindow):
 
         settings_menu = bar.addMenu("&Settings")
         settings_menu.setToolTipsVisible(True)
-        self.act_hardware = self._action(settings_menu, "Hardware Acceleration", self.set_hardware_acceleration,
-                                         tip_key="hardware_acceleration", checkable=True)
-        self.act_hardware.setChecked(self._hardware)
-        self.act_default_target = self._action(settings_menu, "Target LUFS Default…", self.edit_default_target, None,
+        self.act_default_target = self._action(settings_menu, "Default Loudness Target…", self.edit_default_target, None,
                                                "ph.gauge", "target_lufs")
         depth_menu = settings_menu.addMenu("Output Bit Depth Override")
         depth_menu.setToolTipsVisible(True)
@@ -234,6 +221,9 @@ class MainWindow(QMainWindow):
             self.act_depths[subtype] = action
             if subtype is None:
                 depth_menu.addSeparator()
+
+        self.act_save_report = self._action(settings_menu, "Save a Report After Mastering", self.session.set_save_report,
+                                            tip_key="save_report", checkable=True)
 
         help_menu = bar.addMenu("&Help")
         help_menu.setToolTipsVisible(True)
@@ -254,6 +244,7 @@ class MainWindow(QMainWindow):
         # Settings can't change while a batch runs: its results must match what is shown.
         for action in (self.act_load_preset, self.act_default_target, *self.act_depths.values()):
             action.setEnabled(not busy)
+        self.act_save_report.setChecked(self.app_settings.save_report)
         current = s.settings.output_subtype
         if current in self.act_depths:
             self.act_depths[current].setChecked(True)
@@ -262,10 +253,6 @@ class MainWindow(QMainWindow):
         view = self.current_view()
         for name, action in self.act_panels.items():
             action.setChecked(view.panels.is_visible(name))
-
-    def _update_render_label(self) -> None:
-        mode = "GPU rendering" if self._hardware else "Software rendering"
-        self.render_label.setText(f"{mode} · {self.clock.rate:.0f} Hz")
 
     def _update_fullscreen_action(self) -> None:
         full = self.isFullScreen()
@@ -321,7 +308,6 @@ class MainWindow(QMainWindow):
         else:
             self.showMaximized()
         self.clock.attach(self)
-        self._update_render_label()
         self._update_fullscreen_action()
         if not self.app_settings.onboarding_done:
             QTimer.singleShot(350, self._first_run)
@@ -446,6 +432,26 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(summary, 10000)
         self._sync_player()
         self._sync_menus()
+        if not dry_run and not cancelled and self.app_settings.save_report:
+            self._save_report()
+
+    def _report_entries(self) -> list[ReportEntry]:
+        return [ReportEntry(t.track_number, t.title, t.path, t.fmt,
+                            t.analysis.measurements if t.analysis else None,
+                            t.analysis.clipping if t.analysis else None, t.result, t.error)
+                for t in self.session.tracks]
+
+    def _save_report(self) -> None:
+        """Keep an up-to-date report beside the mastered files."""
+        s = self.session
+        if not s.output_dirs or s.batch_settings is None:
+            return
+        summary = batch_summary([t.result for t in s.tracks if t.result], s.batch_settings.target_lufs, False)
+        try:
+            save_album_report(s.output_dirs, self._report_entries(), s.batch_settings, summary, s.results_stale)
+        except OSError:
+            self.statusBar().showMessage(
+                f"{s.last_summary} The report couldn't be updated: close it if it's open in another app.", 10000)
 
     def export_report(self) -> None:
         s = self.session
@@ -453,7 +459,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Add tracks and master them before exporting a report.", 6000)
             return
         folder = s.output_dirs[0] if s.output_dirs else (self.app_settings.last_folder or "")
-        name = f"{s.settings.album or 'Album'} - mastering report.pdf"
+        name = report_name(s.settings.album)
         path, chosen = QFileDialog.getSaveFileName(self, "Export Report", str(Path(folder) / name),
                                                    "PDF document (*.pdf);;CSV spreadsheet (*.csv)")
         if not path:
@@ -463,10 +469,7 @@ class MainWindow(QMainWindow):
             path += ".csv"
         elif not as_csv and not path.lower().endswith(".pdf"):
             path += ".pdf"
-        entries = [ReportEntry(t.track_number, t.title, t.path, t.fmt,
-                               t.analysis.measurements if t.analysis else None,
-                               t.analysis.clipping if t.analysis else None, t.result, t.error)
-                   for t in s.tracks]
+        entries = self._report_entries()
         used = s.batch_settings if s.has_results and s.batch_settings else s.settings
         try:
             if as_csv:
@@ -500,28 +503,12 @@ class MainWindow(QMainWindow):
     def manage_presets(self) -> None:
         ManagePresetsDialog(self.presets, self).exec()
 
-    def set_hardware_acceleration(self, on: bool) -> None:
-        on = bool(on)
-        self.app_settings.hardware_acceleration = on
-        ok = ThemedPlot.set_hardware_acceleration(on)
-        self._hardware = on
-        self.act_hardware.blockSignals(True)
-        self.act_hardware.setChecked(on)
-        self.act_hardware.blockSignals(False)
-        self.advanced.settings_panel.set_hardware_checked(on)
-        self._update_render_label()
-        if not ok:
-            QMessageBox.information(self, "Hardware Acceleration",
-                                    f"The new drawing mode will be used the next time you open {theme.APP_NAME}.")
-        else:
-            self.statusBar().showMessage("Hardware acceleration " + ("on." if on else "off. Drawing now uses the processor."), 5000)
-
     def edit_default_target(self) -> None:
         dialog = DefaultTargetDialog(self.app_settings.default_target_lufs, self)
         if dialog.exec():
             value = dialog.value()
             self.app_settings.default_target_lufs = value
-            self.session.update_settings(target_lufs=value)
+            self.session.update_settings(**({"auto_target": True} if value is None else {"target_lufs": value}))
 
     def set_output_override(self, subtype: str | None) -> None:
         self.app_settings.output_subtype_override = subtype

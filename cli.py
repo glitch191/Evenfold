@@ -15,9 +15,10 @@ import sys
 import time
 from pathlib import Path
 
-from audio.analysis import FLOOR_DB, SUBTYPES, analyze_file, format_samplerate
-from audio.fixes import DEFAULT_STYLE, STYLES, suggest_fixes
+from audio.analysis import FLOOR_DB, SUBTYPES, UnsupportedFileError, analyze_file, format_samplerate
+from audio.fixes import suggest_fixes
 from audio.batch import TrackJob, output_folders, run_batch
+from audio.loudness import automatic_target, level_offset
 from audio.metadata import guess_from_filename
 from audio.processing import MasteringSettings
 from audio.summary import batch_summary
@@ -32,19 +33,18 @@ def _lufs(value: float) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Master a batch of WAV files to a consistent loudness.")
     parser.add_argument("files", nargs="+", help="WAV files (glob patterns allowed)")
-    parser.add_argument("--target", type=float, default=-14.0, help="target loudness in LUFS (default -14)")
+    parser.add_argument("--target", type=float, help="target loudness in LUFS (default: chosen from the songs)")
+    parser.add_argument("--keep-differences", action="store_true", help="keep the level differences between songs")
     parser.add_argument("--ceiling", type=float, default=-1.0, help="true-peak ceiling in dBTP (default -1)")
     parser.add_argument("--dry-run", action="store_true", help="measure only, write nothing")
     parser.add_argument("--out", help="output folder (default: a 'mastered' folder next to each file)")
-    parser.add_argument("--eq-ref", help="reference track for gentle EQ matching")
+    parser.add_argument("--eq-ref", help="reference song for gentle EQ matching (WAV, FLAC, MP3…)")
     parser.add_argument("--eq-strength", type=float, default=0.5, help="EQ matching strength 0..1")
     parser.add_argument("--bit-depth", choices=sorted(BIT_DEPTHS), default="keep",
                         help="force one output bit depth for all files (dithered when reduced)")
     parser.add_argument("--no-spacing", action="store_true", help="leave silences at start/end untouched")
     parser.add_argument("--gap", type=float, default=2.0, help="seconds between tracks (default 2)")
     parser.add_argument("--fix", action="store_true", help="apply every suggested fix")
-    parser.add_argument("--style", choices=sorted(STYLES), default=DEFAULT_STYLE,
-                        help="style the tone and width suggestions compare with")
     parser.add_argument("--workers", type=int, default=None, help="tracks processed in parallel")
     args = parser.parse_args(argv)
 
@@ -57,19 +57,29 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     settings = MasteringSettings(
-        target_lufs=args.target, ceiling_dbtp=args.ceiling, eq_match=bool(args.eq_ref),
+        auto_target=args.target is None, keep_differences=args.keep_differences, ceiling_dbtp=args.ceiling, eq_match=bool(args.eq_ref),
         eq_reference=args.eq_ref, eq_strength=args.eq_strength, even_spacing=not args.no_spacing,
         gap_s=args.gap, output_subtype=BIT_DEPTHS[args.bit_depth], output_dir=args.out,
-        style=args.style,
     )
     jobs = []
     for i, path in enumerate(paths):
         number, title = guess_from_filename(path)
         jobs.append(TrackJob(path=path, title=title, track_number=number or i + 1, track_total=len(paths)))
-        if args.fix:
+        try:
             jobs[-1].analysis = analyze_file(path)
-            jobs[-1].fixes = tuple(s.kind for s in suggest_fixes(
-                jobs[-1].analysis, args.style, settings.target_lufs, settings.ceiling_dbtp))
+        except UnsupportedFileError:
+            pass                            # reported with the results
+    album = [job.analysis for job in jobs if job.analysis]
+    if args.target is not None:
+        settings.target_lufs = args.target
+    else:
+        settings.target_lufs = automatic_target(album, settings.ceiling_dbtp, settings.keep_differences) or settings.target_lufs
+    for job in jobs:
+        if job.analysis and settings.keep_differences:
+            job.level_offset_db = level_offset(job.analysis, album)
+        if job.analysis and args.fix:
+            job.fixes = tuple(s.kind for s in suggest_fixes(
+                job.analysis, settings.target_lufs + (job.level_offset_db or 0.0), settings.ceiling_dbtp))
 
     started = time.perf_counter()
     results = run_batch(jobs, settings, dry_run=args.dry_run, workers=args.workers)

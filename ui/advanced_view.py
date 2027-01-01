@@ -5,7 +5,7 @@ resizable zones."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QScrollArea, QSplitter, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QSplitter, QStackedWidget, QVBoxLayout, QWidget
 
 from . import theme
 from .playback import PlaybackEngine
@@ -13,24 +13,25 @@ from .session import Session
 from .settings import AppSettings
 from .views_common import VisualPanels
 from .widgets import (
-    AdvancedSettingsPanel,
+    AdjustCard,
     Card,
     DropZone,
     LoudnessCard,
     MasterPanel,
     PlayerCard,
     ResultsTable,
+    SettingsCard,
+    SideColumns,
     SuggestionsCard,
     SummaryCard,
     TrackTable,
     TruePeakCard,
     button,
-    wheel_scrolls_past_controls,
 )
 
 MODE = "advanced"
 DEFAULT_SIZES = {
-    "advanced/main": [600, 880, 408],
+    "advanced/columns": [424, 760, theme.TWO_COLUMNS_WIDTH],
     "advanced/center": [360, 300, 280],
     "advanced/lower": [600, 440],
 }
@@ -42,8 +43,7 @@ class AdvancedView(QWidget):
     openOutputRequested = Signal()
     exportReportRequested = Signal()
 
-    def __init__(self, session: Session, engine: PlaybackEngine, app_settings: AppSettings,
-                 hardware_acceleration: bool) -> None:
+    def __init__(self, session: Session, engine: PlaybackEngine, app_settings: AppSettings) -> None:
         super().__init__()
         self.session = session
         self.app_settings = app_settings
@@ -68,8 +68,16 @@ class AdvancedView(QWidget):
         drop.browseRequested.connect(self.browseRequested)
         drop.filesDropped.connect(self.filesDropped)
         tracks.body.addWidget(drop)
-        tracks.setMinimumWidth(360)
-        self.main_split.addWidget(tracks)
+        self.loudness = LoudnessCard(session)
+        left = QWidget()
+        left.setMinimumWidth(360)
+        column = QVBoxLayout(left)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(space["sm"])
+        column.addWidget(tracks, 1)
+        column.addWidget(self.loudness)
+        column.addWidget(TruePeakCard(session))
+        self.main_split.addWidget(left)
 
         # Visualisations and results
         self.center = QStackedWidget()
@@ -92,7 +100,14 @@ class AdvancedView(QWidget):
         results.body.addWidget(ResultsTable(session))
         results.setMinimumHeight(160)
         self.center_split.addWidget(results)
-        self.center.addWidget(self.center_split)
+        self.player = PlayerCard(engine, session)
+        album_page = QWidget()
+        page = QVBoxLayout(album_page)
+        page.setContentsMargins(0, 0, 0, 0)
+        page.setSpacing(space["sm"])
+        page.addWidget(self.center_split, 1)
+        page.addWidget(self.player)
+        self.center.addWidget(album_page)
         self.center.setMinimumWidth(480)
         wrapper = QWidget()
         w = QVBoxLayout(wrapper)
@@ -101,35 +116,13 @@ class AdvancedView(QWidget):
         self.main_split.addWidget(wrapper)
 
         # Controls
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setMinimumWidth(theme.SIDE_PANEL_WIDTH + theme.SPACE["lg"])
-        column = QWidget()
-        column.setObjectName("ScrollBody")
-        c = QVBoxLayout(column)
-        c.setContentsMargins(0, 0, space["sm"], 0)
-        c.setSpacing(space["md"])
         self.master = MasterPanel(session)
         self.master.openOutputRequested.connect(self.openOutputRequested)
-        c.addWidget(self.master)
-        self.suggestions = SuggestionsCard(session, engine)
-        c.addWidget(self.suggestions)
-        self.loudness = LoudnessCard(session)
-        c.addWidget(self.loudness)
-        c.addWidget(TruePeakCard(session))
-        self.player = PlayerCard(engine, session)
-        c.addWidget(self.player)
-        c.addWidget(SummaryCard(session))
-        settings_card = Card()
-        self.settings_panel = AdvancedSettingsPanel(session, hardware_acceleration)
-        settings_card.body.addWidget(self.settings_panel)
-        c.addWidget(settings_card)
-        c.addStretch(1)
-        scroll.setWidget(column)
-        wheel_scrolls_past_controls(scroll)
-        self.main_split.addWidget(scroll)
+        self.suggestions = SuggestionsCard(session, engine, in_advanced=True)
+        self.settings_card = SettingsCard(session)
+        self.adjust = AdjustCard(session, engine, player_in_view=True)
+        self.side = SideColumns(self.master, [self.suggestions, self.adjust], [SummaryCard(session), self.settings_card])
+        self.main_split.addWidget(self.side)
         self.main_split.setStretchFactor(1, 1)
 
         session.tracksChanged.connect(self._on_tracks)
@@ -149,7 +142,7 @@ class AdvancedView(QWidget):
         self._sync_lower()
 
     def _splitters(self) -> dict[str, QSplitter]:
-        return {"advanced/main": self.main_split, "advanced/center": self.center_split,
+        return {"advanced/columns": self.main_split, "advanced/center": self.center_split,
                 "advanced/lower": self.lower_split}
 
     def restore_layout(self) -> None:

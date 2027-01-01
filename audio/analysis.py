@@ -20,6 +20,8 @@ ProgressFn = Callable[[float, str], None]
 CancelFn = Callable[[], bool]
 
 TRUE_PEAK_OVERSAMPLING = 4          # ITU-R BS.1770-4 annex 2: 4x oversampling
+LOUD_PEAK_BLOCK_S = 0.05
+LOUD_PEAK_QUANTILE = 0.99
 LOUDNESS_BLOCK_S = 0.4
 MOMENTARY_WINDOW_S = 0.4
 MOMENTARY_HOP_S = 0.01
@@ -279,6 +281,18 @@ def true_peak(audio: np.ndarray) -> float:
 
 def sample_peak(audio: np.ndarray) -> float:
     return float(np.max(np.abs(audio))) if audio.size else 0.0
+
+
+def loud_peak(audio: np.ndarray, samplerate: int) -> float:
+    """Linear peak that only 1 % of the 50 ms blocks exceed: unlike the highest peak, a few
+    stray hits don't change it."""
+    size = max(1, int(round(LOUD_PEAK_BLOCK_S * samplerate)))
+    count = audio.shape[0] // size
+    if count == 0:
+        return sample_peak(audio)
+    blocks = audio[: count * size].reshape(count, -1)
+    peaks = np.maximum(blocks.max(axis=1), -blocks.min(axis=1))
+    return float(np.quantile(peaks, LOUD_PEAK_QUANTILE))
 
 
 # ---------------------------------------------------------------------------
@@ -550,6 +564,7 @@ class TrackAnalysis:
     spectrum: SpectrumProfile
     momentary: np.ndarray
     mix: MixProfile | None = None
+    loud_peak_db: float = FLOOR_DB      # usual peak of the loud passages, see `loud_peak`
 
 
 def analyze_audio(audio: np.ndarray, fmt: SourceFormat, progress: ProgressFn | None = None) -> TrackAnalysis:
@@ -571,7 +586,28 @@ def analyze_audio(audio: np.ndarray, fmt: SourceFormat, progress: ProgressFn | N
     step(0.9, "Checking the mix")
     mix = mix_profile(audio, sr) if audio.shape[0] > LOUDNESS_BLOCK_S * sr else None     # too short to judge
     step(1.0, "Analyzed")
-    return TrackAnalysis(fmt, measurements, clipping, overview, spectrum, momentary, mix)
+    return TrackAnalysis(fmt, measurements, clipping, overview, spectrum, momentary, mix, to_db(loud_peak(audio, sr)))
+
+
+def read_reference(path: str | Path) -> tuple[SpectrumProfile, float]:
+    """Spectrum and loudness (LUFS) of a finished song used only for comparison. It is never
+    written, so FLAC, MP3 and the other formats libsndfile can read are fine too."""
+    try:
+        with sf.SoundFile(str(path)) as f:
+            audio = f.read(dtype="float32", always_2d=True)
+            samplerate = f.samplerate
+    except (RuntimeError, OSError) as exc:
+        raise UnsupportedFileError("This file couldn't be opened. Try a WAV, FLAC or MP3 file.") from exc
+    if audio.shape[0] == 0:
+        raise UnsupportedFileError("This file doesn't contain any audio.")
+    profile = spectrum_profile(audio, samplerate)
+    if np.any(profile.band_db <= FLOOR_DB):
+        raise UnsupportedFileError("This file is silent or lacks part of the sound, so it can't serve as a reference.")
+    return profile, integrated_loudness(audio, samplerate)
+
+
+def reference_profile(path: str | Path) -> SpectrumProfile:
+    return read_reference(path)[0]
 
 
 def analyze_file(path: str | Path, progress: ProgressFn | None = None) -> TrackAnalysis:

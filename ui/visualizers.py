@@ -1,8 +1,8 @@
 """Visualisations: waveform, spectrum, album loudness bars (pyqtgraph) and the
 loudness / true-peak meters (painted directly with QPainter).
 
-Plots render through OpenGL by default. `ThemedPlot.set_hardware_acceleration`
-switches every live plot between OpenGL and software rendering at runtime.
+Everything is drawn in software: what is on screen is small, so it is fast enough
+as long as nothing is drawn at a finer scale than the pixels (see `_EnvelopeItem`).
 Animated elements (playhead, live meter, live spectrum) are driven by
 `RenderClock`, which ticks at the refresh rate of the screen the window is on.
 """
@@ -10,13 +10,12 @@ Animated elements (playhead, live meter, live spectrum) are driven by
 from __future__ import annotations
 
 import math
-import weakref
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QElapsedTimer, QObject, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QFont, QPainter, QPainterPath, QPen, QScreen
-from PySide6.QtWidgets import QFrame, QGraphicsPathItem, QLabel, QSizePolicy, QStackedWidget, QToolTip, QVBoxLayout, QWidget
+from PySide6.QtGui import QBrush, QFont, QImage, QPainter, QPainterPath, QPen, QScreen, qRgba
+from PySide6.QtWidgets import QFrame, QLabel, QSizePolicy, QStackedWidget, QToolTip, QVBoxLayout, QWidget
 
 from audio.analysis import FLOOR_DB, SpectrumProfile, WaveformOverview, band_power_to_grid, format_duration, spectrum_grid
 
@@ -88,40 +87,10 @@ class RenderClock(QObject):
         self.tick.emit(dt)
 
 
-_hardware = True
-
-
-def _tolerate_gl_teardown() -> None:
-    """pyqtgraph's per-curve GL state can be deleted before its context says
-    goodbye (when a GL viewport is swapped out or the app quits); its cleanup
-    then raises on an already-deleted object. Nothing is left to clean, so the
-    error is ignored instead of being printed."""
-    from pyqtgraph.graphicsItems import PlotCurveItem as curve_module
-
-    state = getattr(curve_module, "OpenGLState", None)
-    if state is None or getattr(state, "_tolerant", False):
-        return
-    original = state.cleanup
-
-    def cleanup(self) -> None:
-        try:
-            original(self)
-        except RuntimeError:
-            pass
-
-    state.cleanup = cleanup
-    state._tolerant = True
-
-
-_tolerate_gl_teardown()
-
-
-def configure_pyqtgraph(hardware_acceleration: bool) -> None:
-    global _hardware
-    _hardware = hardware_acceleration
+def configure_pyqtgraph() -> None:
     pg.setConfigOptions(
         antialias=True,
-        useOpenGL=hardware_acceleration,
+        useOpenGL=False,
         background=theme.COLORS["plot_bg"],
         foreground=theme.COLORS["text_muted"],
     )
@@ -140,15 +109,11 @@ class TimeAxis(pg.AxisItem):
 
 
 class ThemedPlot(pg.PlotWidget):
-    """PlotWidget with the app theme, no pyqtgraph chrome, and switchable OpenGL."""
-
-    _instances: "weakref.WeakSet[ThemedPlot]" = weakref.WeakSet()
+    """PlotWidget with the app theme, and no pyqtgraph chrome."""
 
     def __init__(self, parent: QWidget | None = None, axis_items: dict | None = None) -> None:
         super().__init__(parent, background=theme.COLORS["plot_bg"], axisItems=axis_items or {})
-        ThemedPlot._instances.add(self)
         self.setFrameShape(QFrame.Shape.NoFrame)
-        self.useOpenGL(_hardware)
         item = self.getPlotItem()
         item.hideButtons()
         item.setMenuEnabled(False)
@@ -161,33 +126,111 @@ class ThemedPlot(pg.PlotWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumHeight(96)
 
-    @classmethod
-    def set_hardware_acceleration(cls, enabled: bool) -> bool:
-        """Switch all live plots between OpenGL and software rendering. False if it failed."""
-        configure_pyqtgraph(enabled)
-        ok = True
-        for plot in list(cls._instances):
-            try:
-                plot.useOpenGL(enabled)
-            except Exception:
-                ok = False
-        return ok
-
-    @staticmethod
-    def using_opengl() -> bool:
-        return _hardware
-
 
 # ---------------------------------------------------------------------------
 # Waveform
 # ---------------------------------------------------------------------------
 
-def _envelope_path(times: np.ndarray, high: np.ndarray, low: np.ndarray) -> QPainterPath:
-    x = np.concatenate((times, times[::-1])).astype(np.float64)
-    y = np.concatenate((high, low[::-1])).astype(np.float64)
-    path = pg.arrayToQPath(x, y, connect="all")
-    path.closeSubpath()
-    return path
+class _EnvelopeItem(pg.GraphicsObject):
+    """Peak and RMS envelope of a waveform, computed as an image at the size it is shown.
+
+    A path through every bin (thousands per track, many per pixel) takes about half a
+    second to fill, on every change of size. Counting which rows the bins of each pixel
+    column cover gives the same anti-aliased picture in a few milliseconds. The image is
+    kept, so moving the playhead only copies a strip of it.
+    """
+
+    PEAK_ALPHA, RMS_ALPHA = 0.45, 0.95
+    SAMPLES_PER_PIXEL = 4          # when zoomed in, the envelope is interpolated this finely
+
+    def __init__(self, series: str) -> None:
+        super().__init__()
+        color = theme.color(series)
+        self._colors = [qRgba(color.red(), color.green(), color.blue(), a) for a in range(256)]
+        self._times = np.zeros(0)
+        self._spans: tuple[tuple[np.ndarray, np.ndarray, float], ...] = ()     # top, bottom, opacity
+        self._rect = QRectF()
+        self._key: tuple | None = None
+        self._image: QImage | None = None
+
+    def set_data(self, times: np.ndarray, high: np.ndarray, low: np.ndarray, rms: np.ndarray) -> None:
+        self.prepareGeometryChange()
+        self._times = np.asarray(times, dtype=np.float64)
+        self._spans = ((high, low, self.PEAK_ALPHA), (rms, -rms, self.RMS_ALPHA))
+        top, bottom = max(1.0, float(high.max())), min(-1.0, float(low.min()))
+        self._rect = QRectF(self._times[0], bottom, self._times[-1] - self._times[0], top - bottom)
+        self._key = self._image = None
+        self.update()
+
+    def clear(self) -> None:
+        self.prepareGeometryChange()
+        self._times, self._spans, self._rect = np.zeros(0), (), QRectF()
+        self._key = self._image = None
+
+    def boundingRect(self) -> QRectF:
+        return self._rect
+
+    def paint(self, p: QPainter, *_args) -> None:
+        box = self.getViewBox()
+        if box is None or self._times.size < 2:
+            return
+        ratio = p.device().devicePixelRatioF()
+        to_view = p.worldTransform()
+        shown = to_view.mapRect(box.viewRect())
+        x0, y0 = math.floor(shown.left() * ratio), math.floor(shown.top() * ratio)
+        width, height = math.ceil(shown.right() * ratio) - x0, math.ceil(shown.bottom() * ratio) - y0
+        if width <= 0 or height <= 0:
+            return
+        scale_x, scale_y = to_view.m11() * ratio, to_view.m22() * ratio
+        shift_x, shift_y = to_view.dx() * ratio - x0, to_view.dy() * ratio - y0
+        key = (width, height, scale_x, scale_y, shift_x, shift_y)
+        if key != self._key:
+            self._image = self._render(*key)
+            self._image.setDevicePixelRatio(ratio)
+            self._key = key
+        p.save()
+        p.resetTransform()
+        p.drawImage(QPointF(x0 / ratio, y0 / ratio), self._image)
+        p.restore()
+
+    def _render(self, width: int, height: int, scale_x: float, scale_y: float,
+                shift_x: float, shift_y: float) -> QImage:
+        x = self._times * scale_x + shift_x
+        first = max(0, int(np.searchsorted(x, 0.0)) - 1)
+        last = min(x.size, int(np.searchsorted(x, width)) + 1)
+        x = x[first:last]
+        spans = [(top[first:last], bottom[first:last], alpha) for top, bottom, alpha in self._spans]
+        if x.size < self.SAMPLES_PER_PIXEL * width:
+            fine = (np.arange(width * self.SAMPLES_PER_PIXEL) + 0.5) / self.SAMPLES_PER_PIXEL
+            fine = fine[(fine >= x[0]) & (fine <= x[-1])] if x.size else fine[:0]
+            spans = [(np.interp(fine, x, top), np.interp(fine, x, bottom), alpha) for top, bottom, alpha in spans]
+            x = fine
+        inside = (x >= 0) & (x < width)
+        column = x[inside].astype(np.int64)
+        share = 1.0 / np.maximum(1, np.bincount(column, minlength=width))[column]
+        see_through = np.ones((height, width), dtype=np.float32)
+        for top, bottom, alpha in spans:
+            covered = self._coverage(column, share, top[inside] * scale_y + shift_y,
+                                     bottom[inside] * scale_y + shift_y, width, height)
+            see_through *= 1.0 - alpha * covered
+        levels = np.ascontiguousarray(((1.0 - see_through) * 255.0 + 0.5).astype(np.uint8))
+        image = QImage(levels.data, width, height, width, QImage.Format.Format_Indexed8)
+        image.setColorTable(self._colors)
+        return image.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)      # a copy: `levels` can go
+
+    @staticmethod
+    def _coverage(column: np.ndarray, share: np.ndarray, top: np.ndarray, bottom: np.ndarray,
+                  width: int, height: int) -> np.ndarray:
+        """Share of every pixel covered by the spans of its column (0 to 1)."""
+        cells, weights = [], []
+        for edge, sign in ((top, 1.0), (bottom, -1.0)):
+            edge = np.clip(edge, 0.0, height)
+            row = edge.astype(np.int64)
+            part = edge - row
+            cells += [row * width + column, (row + 1) * width + column]
+            weights += [sign * share * (1.0 - part), sign * share * part]
+        steps = np.bincount(np.concatenate(cells), np.concatenate(weights), minlength=(height + 2) * width)
+        return np.cumsum(steps.reshape(height + 2, width)[:height].astype(np.float32), axis=0)
 
 
 class _WaveformLane(QWidget):
@@ -209,15 +252,8 @@ class _WaveformLane(QWidget):
         vb.enableAutoRange(False)
         self.plot.showGrid(x=False, y=False)
 
-        self._peak = QGraphicsPathItem()
-        self._peak.setBrush(QBrush(theme.color(series, 0.45)))
-        self._peak.setPen(QPen(Qt.PenStyle.NoPen))
-        self._rms = QGraphicsPathItem()
-        self._rms.setBrush(QBrush(theme.color(series, 0.95)))
-        self._rms.setPen(QPen(Qt.PenStyle.NoPen))
-        for path_item in (self._peak, self._rms):
-            path_item.setCacheMode(QGraphicsPathItem.CacheMode.DeviceCoordinateCache)
-            item.addItem(path_item)
+        self._envelope = _EnvelopeItem(series)
+        item.addItem(self._envelope)
 
         self._centre = pg.InfiniteLine(pos=0, angle=0, pen=_pen("grid"))
         self._full_scale = [pg.InfiniteLine(pos=s, angle=0, pen=_pen("bad", 1, 0.35, Qt.PenStyle.DotLine)) for s in (1.0, -1.0)]
@@ -246,14 +282,12 @@ class _WaveformLane(QWidget):
     def set_overview(self, overview: WaveformOverview | None, offset_s: float = 0.0,
                      ceiling_db: float | None = None) -> None:
         if overview is None or overview.times.size < 2:
-            self._peak.setPath(QPainterPath())
-            self._rms.setPath(QPainterPath())
+            self._envelope.clear()
             self._stack.setCurrentWidget(self._empty)
             self._duration = 0.0
             return
         times = overview.times + offset_s
-        self._peak.setPath(_envelope_path(times, overview.high, overview.low))
-        self._rms.setPath(_envelope_path(times, overview.rms, -overview.rms))
+        self._envelope.set_data(times, overview.high, overview.low, overview.rms)
         self._duration = float(times[-1])
         if ceiling_db is not None:
             level = 10 ** (ceiling_db / 20)
@@ -459,13 +493,13 @@ class BatchComparisonView(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.plot)
-        self._rows: list[tuple[int, int, str, float, float | None]] = []
+        self._rows: list[tuple[int, int, str, float, float | None, float]] = []
         self._floor = -30.0
         self.plot.scene().sigMouseClicked.connect(self._on_click)
         self.plot.scene().sigMouseMoved.connect(self._on_hover)
 
-    def set_tracks(self, rows: list[tuple[int, int, str, float, float | None]], target: float, selected_uid: int) -> None:
-        """rows: (uid, track number, title, loudness before, loudness after or None)."""
+    def set_tracks(self, rows: list[tuple[int, int, str, float, float | None, float]], target: float, selected_uid: int) -> None:
+        """rows: (uid, track number, title, loudness before, loudness after or None, the track's own target)."""
         self._rows = [r for r in rows if math.isfinite(r[3]) and r[3] > FLOOR_DB]
         values = [r[3] for r in self._rows] + [r[4] for r in self._rows if r[4] is not None and math.isfinite(r[4])]
         self._floor = math.floor(min(values + [target - 12]) / 6.0) * 6.0 - 2.0
@@ -481,8 +515,9 @@ class BatchComparisonView(QWidget):
                   [QBrush(Qt.BrushStyle.NoBrush) if done else QBrush(theme.color("before", 0.55)) for done in has_after],
                   [ghost_pen if done else QPen(Qt.PenStyle.NoPen) for done in has_after])
         ax, ah = x[has_after], after[has_after]
+        wanted = [r[5] for r, done in zip(self._rows, has_after) if done]
         _set_bars(self._after, ax, floor, ah - floor, 0.62,
-                  [QBrush(theme.color(deviation_color(v, target), 0.85)) for v in ah],
+                  [QBrush(theme.color(deviation_color(v, w), 0.85)) for v, w in zip(ah, wanted)],
                   [QPen(Qt.PenStyle.NoPen) for _ in ah])
         sel = [i for i, r in enumerate(self._rows) if r[0] == selected_uid]
         if sel:
@@ -518,7 +553,7 @@ class BatchComparisonView(QWidget):
         if i < 0:
             QToolTip.hideText()
             return
-        _, number, title, before, after = self._rows[i]
+        _, number, title, before, after, _target = self._rows[i]
         global_pos = self.plot.mapToGlobal(self.plot.mapFromScene(scene_pos))
         QToolTip.showText(global_pos, album_bar_tip(number, title, before, after), self.plot)
 

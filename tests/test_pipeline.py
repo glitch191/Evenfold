@@ -9,6 +9,7 @@ import hashlib
 import math
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -26,6 +27,7 @@ from audio.analysis import (
 )
 from audio.batch import TrackJob, run_batch
 from audio.processing import (
+    TrackAdjustment,
     MasteringSettings,
     backward_mean,
     needs_dither,
@@ -33,7 +35,7 @@ from audio.processing import (
     quantize,
     window_max,
 )
-from tests.make_test_album import ALBUM, write_album
+from tests.make_test_album import ALBUM, synth, write_album
 
 
 @pytest.fixture(scope="module")
@@ -234,17 +236,16 @@ def test_unsupported_files_are_explained(tmp_path):
 
 
 def test_album_turned_down_is_explained():
-    from types import SimpleNamespace
-
     from audio.summary import batch_summary, turned_down_hint
 
     def results(*gains):
-        return [SimpleNamespace(gain_db=g, input_lufs=-14.0 - g, after=SimpleNamespace(lufs=-14.0), error="")
+        return [SimpleNamespace(gain_db=g, input_lufs=-14.0 - g, after=SimpleNamespace(lufs=-14.0), error="",
+                                adjustment=TrackAdjustment(), intended_offset_db=0.0, level_offset_db=None)
                 for g in gains]
 
     # Mixes already louder than the target (one only a little): the summary says why it got quieter.
     hint = turned_down_hint(results(-1.3, -2.5, -0.53, -2.7), -14.0)
-    assert "turned down" in hint and "-11 LUFS preset" in hint
+    assert "turned down" in hint and "Automatic Loudness preset" in hint
     # At a loud target, no suggestion of an even louder preset.
     assert "preset" not in turned_down_hint(results(-1.5, -2.0), -10.0)
     # A track that was raised, or barely changed, means it isn't the whole album.
@@ -252,3 +253,121 @@ def test_album_turned_down_is_explained():
     assert turned_down_hint(results(-2.0, -0.4), -14.0) == ""
     assert turned_down_hint(results(-0.6, -0.7), -14.0) == ""    # less than 1 dB on average
     assert batch_summary(results(-1.0, 3.0), -14.0, dry_run=True).endswith("target.")
+
+
+def test_reference_can_be_any_audio_file(album, tmp_path):
+    from audio.analysis import UnsupportedFileError, reference_profile
+    from audio.batch import reference_spectrum
+
+    rng = np.random.default_rng(2)
+    song = (rng.standard_normal((44100 * 4, 2)) * 0.1).clip(-1, 1)
+    flac = tmp_path / "Reference.flac"
+    sf.write(str(flac), song, 44100)
+    before = flac.read_bytes()
+    job = TrackJob(path=str(album[0]))
+    settings = MasteringSettings(output_dir=str(tmp_path / "out"), eq_match=True, eq_reference=str(flac), eq_strength=1.0)
+    np.testing.assert_allclose(reference_spectrum([job], settings).band_db, reference_profile(flac).band_db)
+    result, = run_batch([job], settings)
+    assert result.ok and result.eq_bands and not result.is_eq_reference
+    assert flac.read_bytes() == before                      # only read
+    assert [f.name for f in (tmp_path / "out").iterdir()] == [Path(result.output_path).name]
+
+    text = tmp_path / "notes.flac"
+    text.write_text("not audio")
+    silent = tmp_path / "silent.wav"
+    sf.write(str(silent), np.zeros((44100, 2)), 44100)
+    for bad in (text, silent, tmp_path / "missing.wav"):
+        with pytest.raises(UnsupportedFileError):
+            reference_profile(bad)
+
+
+def test_adjustment_changes_one_track_and_matches_its_preview(album, tmp_path):
+    from audio.batch import Recipe, render_adjusted
+    from audio.processing import dither_seed, needs_dither, quantize
+
+    settings = MasteringSettings(output_dir=str(tmp_path / "out"))
+    plain, = run_batch([TrackJob(path=str(album[0]))], settings)
+    adjustment = TrackAdjustment(volume_db=-2.0, bass_db=2.0, treble_db=-3.0)
+    job = TrackJob(path=str(album[0]), adjustment=adjustment)
+    result, = run_batch([job], settings)
+    assert result.after.lufs == pytest.approx(plain.after.lufs - 2.0, abs=0.15)
+    assert result.after.true_peak_db <= settings.ceiling_dbtp + 0.05
+    tilt = (result.spectrum_after.band_db - plain.spectrum_after.band_db)
+    assert tilt[0] - tilt[2] > 1.0 and tilt[-1] - tilt[2] < -1.5
+    assert "2 dB quieter" in result.description.headline
+    assert any("Treble -3.0 dB" in line for line in result.description.details)
+
+    # What is heard before applying is exactly what is saved.
+    heard, _silence = render_adjusted(Recipe(TrackJob(path=str(album[0])), settings), adjustment, lambda: False)
+    subtype = result.output_subtype
+    expected = quantize(heard, subtype, needs_dither(result.fmt.subtype, subtype), dither_seed(heard))
+    saved, _ = sf.read(result.output_path, dtype=str(expected.dtype), always_2d=True)
+    np.testing.assert_array_equal(saved, expected)
+
+
+def test_louder_adjustment_keeps_peaks_under_the_ceiling(album, tmp_path):
+    settings = MasteringSettings(output_dir=str(tmp_path))
+    result, = run_batch([TrackJob(path=str(album[1]), adjustment=TrackAdjustment(volume_db=3.0))], settings)
+    assert result.after.true_peak_db <= settings.ceiling_dbtp + 0.05
+
+
+def test_album_report_is_saved_beside_the_songs(album, tmp_path):
+    from audio.summary import batch_summary
+    from reports.report_export import ReportEntry, export_csv, report_name, save_album_report
+
+    settings = MasteringSettings(output_dir=str(tmp_path / "out"), album='What: "If"?')
+    result, = run_batch([TrackJob(path=str(album[0]), adjustment=TrackAdjustment(volume_db=-1.0))], settings)
+    assert batch_summary([result], settings.target_lufs, False).endswith("with your adjustment.")
+    entries = [ReportEntry(1, "Song", str(album[0]), result.fmt, result.before, result.clipping, result)]
+    for _ in range(2):                                      # the second one replaces the first
+        path, = save_album_report([str(tmp_path / "out")], entries, settings, "Done.")
+    assert Path(path).read_bytes().startswith(b"%PDF") and Path(path).name == "What_ _If__ - mastering report.pdf"
+    assert len(list((tmp_path / "out").glob("*"))) == 2 and not list((tmp_path / "out").glob(".*"))
+    assert report_name("") == "Album - mastering report.pdf"
+    export_csv(tmp_path / "report.csv", entries, settings)
+    assert "Volume -1.0 dB" in (tmp_path / "report.csv").read_text(encoding="utf-8-sig")
+
+
+def _level(lufs: float, peak: float, loud_peak: float):
+    return SimpleNamespace(measurements=SimpleNamespace(lufs=lufs, true_peak_db=peak), loud_peak_db=loud_peak)
+
+
+def test_automatic_target_is_the_loudest_clean_level():
+    from audio.loudness import automatic_target
+
+    punchy, dense = _level(-12.3, 0.2, -1.7), _level(-10.4, -0.1, -0.2)
+    assert automatic_target([punchy], -1.0) == -11.0          # -10.6, rounded towards less limiting
+    assert automatic_target([punchy, dense], -1.0) == -11.0   # the most demanding song decides
+    assert automatic_target([punchy], -2.0) == -12.0
+    assert automatic_target([_level(-20.0, 0.0, -1.0)], -1.0) == -14.0
+    assert automatic_target([_level(-5.0, 0.0, -0.1)], -1.0) == -9.0
+    stray_hit = _level(-15.0, 0.0, -8.0)
+    assert automatic_target([stray_hit], -1.0) == -13.0       # its single highest peak counts too
+    silent = _level(float("-inf"), -120.0, -120.0)
+    assert automatic_target([silent], -1.0) is None and automatic_target([], -1.0) is None
+    assert automatic_target([punchy, silent], -1.0) == -11.0
+    # A calm song with high peaks no longer limits the others when it stays below them.
+    calm = _level(-20.0, -3.0, -4.0)
+    assert automatic_target([punchy, calm], -1.0) == -14.0
+    assert automatic_target([punchy, calm], -1.0, keep_differences=True) == -11.0
+
+
+def test_level_differences_are_kept(tmp_path):
+    from audio.loudness import level_offset
+    from audio.summary import batch_summary
+
+    sr = 44100
+    loud = synth(ALBUM[0], 5)[: sr * 8]
+    paths = []
+    for name, gain_db in (("loud", 0.0), ("calm", -6.0)):
+        paths.append(str(tmp_path / f"{name}.wav"))
+        sf.write(paths[-1], loud * 10 ** (gain_db / 20), sr, subtype="FLOAT")
+    settings = MasteringSettings(target_lufs=-16.0, keep_differences=True, output_dir=str(tmp_path / "out"))
+    jobs = [TrackJob(path=p, analysis=analyze_file(p)) for p in paths]
+    for job in jobs:
+        job.level_offset_db = level_offset(job.analysis, [j.analysis for j in jobs])
+    first, second = run_batch(jobs, settings, dry_run=False)
+    assert abs(first.after.lufs + 16.0) < 0.3 and abs(second.after.lufs + 22.0) < 0.3
+    assert abs(first.gain_db - second.gain_db) < 0.1
+    assert any("below the loudest" in line for line in second.description.details)
+    assert batch_summary([first, second], -16.0, False) == "2 tracks mastered, all within 0.1 LU of the target."

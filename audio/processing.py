@@ -52,6 +52,11 @@ LOUDNESS_TOLERANCE_LU = 0.1
 SILENCE_THRESHOLD_DB = -60.0
 MIN_SILENCE_S = 0.005
 
+ADJUST_VOLUME_RANGE = (-6.0, 3.0)        # dB, changes made by ear after mastering
+ADJUST_TONE_RANGE = (-3.0, 3.0)
+ADJUST_BASS_HZ = 150.0
+ADJUST_TREBLE_HZ = 5000.0
+
 INT_BITS = {"PCM_U8": 8, "PCM_S8": 8, "PCM_16": 16, "PCM_24": 24, "PCM_32": 32}
 OUTPUT_SUBTYPE_CHOICES = ("PCM_16", "PCM_24", "PCM_32", "FLOAT")
 _QUANTIZE_CHUNK = 1 << 20
@@ -66,7 +71,7 @@ class Cancelled(Exception):
 # ---------------------------------------------------------------------------
 
 PRESET_FIELDS = (
-    "target_lufs", "ceiling_dbtp", "eq_match", "eq_strength",
+    "target_lufs", "auto_target", "keep_differences", "ceiling_dbtp", "eq_match", "eq_strength",
     "even_spacing", "gap_s", "output_subtype",
 )
 
@@ -74,9 +79,11 @@ PRESET_FIELDS = (
 @dataclass
 class MasteringSettings:
     target_lufs: float = DEFAULT_TARGET_LUFS
+    auto_target: bool = False            # target_lufs follows the album (see audio.loudness)
+    keep_differences: bool = False       # the loudest song gets the target, the others stay below it
     ceiling_dbtp: float = DEFAULT_CEILING_DBTP
     eq_match: bool = False
-    eq_reference: str | None = None      # path of the reference track in the batch
+    eq_reference: str | None = None      # path of the reference: a track of the batch or any other song
     eq_strength: float = DEFAULT_EQ_STRENGTH
     even_spacing: bool = True
     lead_in_s: float = DEFAULT_LEAD_IN_S
@@ -86,7 +93,6 @@ class MasteringSettings:
     suffix: str = "_mastered"
     album: str = ""
     album_artist: str = ""
-    style: str = "general"               # key of fixes.STYLES: what the tone suggestion compares with
 
     def copy(self) -> "MasteringSettings":
         return MasteringSettings(**asdict(self))
@@ -104,7 +110,9 @@ class MasteringSettings:
         number("ceiling_dbtp", *CEILING_RANGE)
         number("eq_strength", 0.0, 1.0)
         number("gap_s", *GAP_RANGE)
-        for key in ("eq_match", "even_spacing"):
+        if "target_lufs" in data:            # presets from before the automatic target only have a number
+            self.auto_target = False
+        for key in ("auto_target", "keep_differences", "eq_match", "even_spacing"):
             if isinstance(data.get(key), bool):
                 setattr(self, key, data[key])
         if "output_subtype" in data:
@@ -286,6 +294,26 @@ def apply_eq(audio: np.ndarray, samplerate: int, bands: tuple[EqBand, ...]) -> n
     return np.ascontiguousarray(processed.T, dtype=np.float64)
 
 
+@dataclass(frozen=True)
+class TrackAdjustment:
+    """What the user changed by ear on one track, on top of the album's mastering."""
+
+    volume_db: float = 0.0
+    bass_db: float = 0.0
+    treble_db: float = 0.0
+
+    @property
+    def bands(self) -> tuple[EqBand, ...]:
+        bands = (EqBand("low_shelf", ADJUST_BASS_HZ, 0.707, self.bass_db, "Bass"),
+                 EqBand("high_shelf", ADJUST_TREBLE_HZ, 0.707, self.treble_db, "Treble"))
+        return tuple(b for b in bands if b.gain_db)
+
+    @property
+    def description(self) -> str:
+        volume = [f"Volume {self.volume_db:+.1f} dB"] if self.volume_db else []
+        return ", ".join(volume + [b.description for b in self.bands])
+
+
 # ---------------------------------------------------------------------------
 # Silence and spacing
 # ---------------------------------------------------------------------------
@@ -384,8 +412,11 @@ def master_audio(
     eq_bands: tuple[EqBand, ...] = (),
     progress: ProgressFn | None = None,
     cancel: CancelFn | None = None,
+    volume_db: float = 0.0,
 ) -> MasteringOutcome:
     """EQ (optional) -> loudness gain -> true-peak limiter -> silence normalisation.
+
+    `volume_db` moves this track away from the album's loudness target.
 
     The limiter always comes after the gain. When limiting pulls the loudness
     below the target, a little make-up gain (at most MAX_LOUDNESS_MAKEUP_DB)
@@ -404,7 +435,8 @@ def master_audio(
 
     step(0.15, "Matching volume")
     input_lufs = integrated_loudness(x, samplerate)
-    gain = loudness_gain_db(input_lufs, settings.target_lufs)
+    target = settings.target_lufs + volume_db
+    gain = loudness_gain_db(input_lufs, target) if math.isfinite(input_lufs) else volume_db
     envelope = true_peak_envelope(x)        # scales linearly with gain, so it is computed once
     makeup = 0.0
     for attempt in range(3):
@@ -413,7 +445,7 @@ def master_audio(
         y, limiter = true_peak_limit(x * linear, samplerate, settings.ceiling_dbtp, envelope * linear)
         if not math.isfinite(input_lufs) or limiter.max_reduction_db < 0.05:
             break
-        shortfall = settings.target_lufs - integrated_loudness(y, samplerate)
+        shortfall = target - integrated_loudness(y, samplerate)
         if shortfall <= LOUDNESS_TOLERANCE_LU or makeup >= MAX_LOUDNESS_MAKEUP_DB:
             break
         makeup = min(MAX_LOUDNESS_MAKEUP_DB, makeup + shortfall)

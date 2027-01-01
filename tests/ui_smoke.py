@@ -3,7 +3,7 @@
 Uses throwaway settings (an INI file in a temp folder), so it never touches the
 settings of an installed copy.
 
-    python -m tests.ui_smoke OUTPUT_FOLDER [--software] [--size 1920x1080]
+    python -m tests.ui_smoke OUTPUT_FOLDER [--size 1920x1080]
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt, QTimer
-from PySide6.QtGui import QSurfaceFormat
 from PySide6.QtWidgets import QApplication
 
 from tests.make_test_album import write_album
@@ -41,7 +40,6 @@ def pump(app: QApplication, seconds: float) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("out")
-    parser.add_argument("--software", action="store_true")
     parser.add_argument("--size", default="1920x1080")
     parser.add_argument("--hidden", action="store_true", help="render without showing the window")
     args = parser.parse_args()
@@ -49,10 +47,6 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     width, height = (int(v) for v in args.size.split("x"))
 
-    surface = QSurfaceFormat()
-    surface.setSwapInterval(1)
-    QSurfaceFormat.setDefaultFormat(surface)
-    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication(sys.argv[:1])
     app.setApplicationName("EvenfoldSmokeTest")
 
@@ -65,8 +59,8 @@ def main() -> int:
     temp = Path(tempfile.mkdtemp())
     settings = AppSettings(QSettings(str(temp / "settings.ini"), QSettings.Format.IniFormat))
     settings.onboarding_done = True
-    configure_pyqtgraph(not args.software)
-    window = MainWindow(settings, not args.software)
+    configure_pyqtgraph()
+    window = MainWindow(settings)
     window.resize(width, height)
     if args.hidden:
         window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
@@ -104,9 +98,6 @@ def main() -> int:
     window.set_mode("advanced")
     window.session.select(window.session.tracks[0].uid)
     shot("06_advanced")
-    window.advanced.settings_panel.set_expanded(True)
-    pump(app, 0.3)
-    shot("07_advanced_settings_open")
 
     # Tone matching preview with the album's second track as reference.
     window.session.update_settings(eq_match=True, eq_reference=window.session.tracks[1].path)
@@ -135,11 +126,6 @@ def main() -> int:
         print(f"playing={playing} frames={len(frames)} measured={rate:.0f} Hz screen={window.clock.rate:.0f} Hz")
     else:
         print(f"playing={playing} no frames")
-
-    from ui.visualizers import ThemedPlot
-    print("toggle to software:", ThemedPlot.set_hardware_acceleration(False))
-    shot("10_advanced_software")
-    print("toggle to hardware:", ThemedPlot.set_hardware_acceleration(True))
 
     from ui.onboarding import OnboardingDialog
     from ui.dialogs import AboutDialog, BasicsDialog

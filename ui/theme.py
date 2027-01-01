@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleFactory
 
 APP_NAME = "Evenfold"
 APP_TAGLINE = "Album Mastering"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 ORG_NAME = "Evenfold"
 
 PALETTE: dict[str, str] = {
@@ -108,7 +108,9 @@ RADIUS: dict[str, int] = {"sm": 6, "md": 8, "lg": 12, "xl": 16}
 
 # Fixed layout dimensions (multiples of 8)
 SIDEBAR_WIDTH = 344
-SIDE_PANEL_WIDTH = 360
+SIDE_PANEL_WIDTH = 360                # one column of controls
+TWO_COLUMNS_MIN_WIDTH = 656           # below this, the controls fold into one column
+TWO_COLUMNS_WIDTH = 704
 HEADER_HEIGHT = 64
 
 FONT_CANDIDATES = ("Segoe UI Variable Text", "Segoe UI", "Inter", "SF Pro Text", "Helvetica Neue", "Arial")

@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
-    QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -46,10 +45,12 @@ from PySide6.QtWidgets import (
 )
 
 from audio.analysis import FLOOR_DB, SUBTYPES, format_duration
-from audio.fixes import STYLES, Suggestion
+from audio.fixes import Suggestion
 from audio.processing import (
+    ADJUST_TONE_RANGE,
+    ADJUST_VOLUME_RANGE,
+    TrackAdjustment,
     CEILING_RANGE,
-    DEFAULT_TARGET_LUFS,
     GAP_RANGE,
     OUTPUT_SUBTYPE_CHOICES,
     TARGET_LUFS_RANGE,
@@ -91,7 +92,7 @@ def loudness_phrase(value: float | None, target: float) -> str:
     """Plain-language position of a loudness reading relative to the target."""
     if value is None or not math.isfinite(value):
         return "Waiting for a measurement"
-    standard = "the streaming standard" if abs(target - DEFAULT_TARGET_LUFS) < 0.05 else "your target"
+    standard = "the target"
     off = value - target
     if abs(off) <= 0.5:
         return f"Volume matched to {standard}"
@@ -131,34 +132,28 @@ def button(text: str, variant: str | None = None, icon_name: str | None = None, 
 
 
 class _WheelScrollsColumn(QObject):
-    """Hands the mouse wheel over a value control to the column's scroll bar."""
-
-    def __init__(self, scroll: QScrollArea) -> None:
-        super().__init__(scroll)
-        self._bar = scroll.verticalScrollBar()
+    """Hands the mouse wheel over a value control to the scroll bar of the column it is in."""
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
         if event.type() == QEvent.Type.Wheel:
-            QApplication.sendEvent(self._bar, event)
+            parent = watched.parentWidget()
+            while parent is not None and not isinstance(parent, QScrollArea):     # controls can change column
+                parent = parent.parentWidget()
+            if parent is not None:
+                QApplication.sendEvent(parent.verticalScrollBar(), event)
             return True
         return False
 
 
-def wheel_scrolls_past_controls(scroll: QScrollArea) -> None:
+def wheel_scrolls_past_controls(owner: QObject, widgets: list[QWidget]) -> None:
     """Scrolling a side column must never change a setting it passes over: spin boxes,
     sliders and drop-downs ignore the wheel there (clicks and the keyboard still work)."""
-    guard = _WheelScrollsColumn(scroll)
-    for control in scroll.widget().findChildren(QWidget):
-        if isinstance(control, (QAbstractSpinBox, QAbstractSlider, QComboBox)):
-            control.setFocusPolicy(Qt.FocusPolicy.StrongFocus)     # the wheel no longer gives them focus
-            control.installEventFilter(guard)
-
-
-def divider() -> QFrame:
-    line = QFrame()
-    line.setObjectName("Divider")
-    line.setFrameShape(QFrame.Shape.NoFrame)
-    return line
+    guard = _WheelScrollsColumn(owner)
+    for widget in widgets:
+        for control in widget.findChildren(QWidget):
+            if isinstance(control, (QAbstractSpinBox, QAbstractSlider, QComboBox)):
+                control.setFocusPolicy(Qt.FocusPolicy.StrongFocus)     # the wheel no longer gives them focus
+                control.installEventFilter(guard)
 
 
 # ---------------------------------------------------------------------------
@@ -293,40 +288,58 @@ class SegmentedControl(QFrame):
         self._buttons[key].setEnabled(enabled)
 
 
-class CollapsibleSection(QWidget):
-    toggled = Signal(bool)
+class SideColumns(QWidget):
+    """The controls beside the plots, all in view at once: two columns, or a single one when
+    there isn't enough width. A column only scrolls when the window is too short for it."""
 
-    def __init__(self, title: str, expanded: bool = False) -> None:
+    def __init__(self, pinned: QWidget, first: list[QWidget], second: list[QWidget]) -> None:
         super().__init__()
-        self._title = title
-        self.toggle = QToolButton()
-        self.toggle.setObjectName("SectionToggle")
-        self.toggle.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.toggle.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.toggle.setCheckable(True)
-        self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.toggle.setIconSize(QSize(16, 16))
-        self.toggle.setText(title)
-        self.content = QWidget()
-        self.content_layout = QVBoxLayout(self.content)
-        self.content_layout.setContentsMargins(8, 4, 8, 8)
-        self.content_layout.setSpacing(theme.SPACE["sm"])
-        layout = QVBoxLayout(self)
+        self.setMinimumWidth(theme.SIDE_PANEL_WIDTH)
+        self._second = second
+        self._two: bool | None = None
+        gap = theme.SPACE["sm"]
+        self.scrolls: list[QScrollArea] = []
+        self._columns: list[QVBoxLayout] = []
+        for widgets in (first, []):                         # resizeEvent places the second group
+            body = QWidget()
+            body.setObjectName("ScrollBody")
+            column = QVBoxLayout(body)
+            column.setContentsMargins(0, 0, gap, 0)         # keeps the scroll bar off the cards
+            column.setSpacing(gap)
+            for widget in widgets:
+                column.addWidget(widget)
+            column.addStretch(1)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            scroll.setWidget(body)
+            self.scrolls.append(scroll)
+            self._columns.append(column)
+        wheel_scrolls_past_controls(self, first + second)
+        left = QVBoxLayout()
+        left.setSpacing(gap)
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, gap, 0)                # same width as the cards below
+        top.addWidget(pinned)
+        left.addLayout(top)
+        left.addWidget(self.scrolls[0], 1)
+        layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        layout.addWidget(self.toggle)
-        layout.addWidget(self.content)
-        self.toggle.toggled.connect(self._apply)
-        self.toggle.setChecked(expanded)
-        self._apply(expanded)
+        layout.setSpacing(gap)
+        layout.addLayout(left, 1)
+        layout.addWidget(self.scrolls[1], 1)
 
-    def _apply(self, expanded: bool) -> None:
-        self.toggle.setIcon(theme.icon("ph.caret-down-bold" if expanded else "ph.caret-right-bold", "text_muted"))
-        self.content.setVisible(expanded)
-        self.toggled.emit(expanded)
-
-    def set_expanded(self, expanded: bool) -> None:
-        self.toggle.setChecked(expanded)
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        two = self.width() >= theme.TWO_COLUMNS_MIN_WIDTH
+        if two == self._two:
+            return
+        self._two = two
+        column = self._columns[1 if two else 0]
+        for widget in self._second:
+            column.insertWidget(column.count() - 1, widget)
+        self.scrolls[1].setVisible(two)
 
 
 # ---------------------------------------------------------------------------
@@ -625,8 +638,9 @@ class TrackTable(QTableWidget):
         head = self.horizontalHeader()
         head.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         head.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for col, width in ((0, 40), (2, 96), (3, 92), (4, 76), (5, 56), (6, 112)):
+        for col, width in ((0, 40), (2, 96), (3, 92), (4, 76), (5, 56), (6, 96)):
             self.setColumnWidth(col, width)
+        head.moveSection(6, 2)              # Status next to the title: in view even when the panel is narrow
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._syncing = False
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -779,7 +793,7 @@ class ResultsTable(QTableWidget):
     def _cells(self, track: Track) -> list[tuple[str, str | None, str]]:
         """(text, colour name, tooltip) for each column."""
         a, r = track.analysis, track.result
-        target = self.session.settings.target_lufs
+        target = self.session.track_target(track)
         fmt = track.fmt
         fmt_text = fmt.summary if fmt else "—"
         if r is not None and r.ok and r.output_subtype and fmt and r.output_subtype != fmt.subtype:
@@ -793,7 +807,7 @@ class ResultsTable(QTableWidget):
             (fmt_lufs(before_lufs), None, ""),
         ]
         if r is not None and r.ok:
-            color = deviation_color(r.after.lufs, target) if math.isfinite(r.after.lufs) else None
+            color = deviation_color(r.after.lufs, target + r.adjustment.volume_db) if math.isfinite(r.after.lufs) else None
             cells += [
                 (fmt_lufs(r.after.lufs), color, ""),
                 (fmt_db(r.gain_db, signed=True), None, ""),
@@ -925,7 +939,6 @@ class MasterPanel(Card):
         self.body.addWidget(self.busy_box)
         self.body.addWidget(self.outcome_box)
         self.body.addWidget(self.stale)
-        self.body.addWidget(divider())
         self.body.addWidget(Reassurance())
 
         session.busyChanged.connect(self.refresh)
@@ -944,7 +957,6 @@ class MasterPanel(Card):
         self.preview.setVisible(not busy)
         self.busy_box.setVisible(busy)
         target = s.settings.target_lufs
-        standard = "the streaming volume standard" if abs(target - DEFAULT_TARGET_LUFS) < 0.05 else "your loudness target"
         if not s.tracks:
             self.explain.setText("Add your songs to get started.")
         elif s.analyzing:
@@ -953,9 +965,12 @@ class MasterPanel(Card):
             pending = s.pending_suggestions()
             noun = "suggestion" if pending == 1 else "suggestions"
             self.explain.setText(
-                f"Matches every song to {standard} ({target:g} LUFS) and keeps peaks safe "
-                f"({s.settings.ceiling_dbtp:g} dBTP)."
-                + (f" {pending} {noun} to review below, track by track." if pending else ""))
+                ("Brings your loudest song" if s.settings.keep_differences else "Brings every song")
+                + f" to {target:g} LUFS"
+                + (", as loud as your album gets without losing punch." if s.settings.auto_target else ".")
+                + (" The level differences between songs are kept." if s.settings.keep_differences else "")
+                + f" Peaks stay under {s.settings.ceiling_dbtp:g} dBTP."
+                + (f" {pending} {noun} to review." if pending else ""))
         self.explain.setVisible(not busy)
         show_outcome = bool(s.last_summary) and not busy and s.last_run_dry is not None and bool(s.tracks)
         if show_outcome:
@@ -976,8 +991,78 @@ class MasterPanel(Card):
         self.refresh()
 
 
+class ReferencePicker(QComboBox):
+    """The song whose tone the album is matched to: none, a track of the album, or any other file."""
+
+    CHOOSE = "choose"
+
+    def __init__(self, session: Session) -> None:
+        super().__init__()
+        self.session = session
+        self._shown: tuple | None = None
+        self.setToolTip(tip("eq_reference"))
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(12)
+        self.activated.connect(self._on_activated)
+        for signal in (session.settingsChanged, session.tracksChanged, session.trackChanged):
+            signal.connect(self.refresh)
+        self.refresh()
+
+    def refresh(self, *_args) -> None:
+        s = self.session
+        items = [("None", None)] + [(f"{t.track_number}. {t.title}", t.path) for t in s.tracks]
+        current = 0
+        if s.settings.eq_match:
+            track = s.reference_track()
+            if track is not None:
+                current = s.index_of(track.uid) + 1
+        other = s.reference_file
+        if other is not None:
+            items.append((other.title, other.path))
+            if s.settings.eq_match and s.settings.eq_reference == other.path and s.reference_track() is None:
+                current = len(items) - 1
+        if s.reference_loading:
+            items.append((f"Reading “{Path(s.reference_loading).stem}”…", s.reference_loading))
+            current = len(items) - 1
+        items.append(("Choose a file…", self.CHOOSE))
+        if (items, current) == self._shown:         # progress updates arrive many times per second
+            return
+        self._shown = (items, current)
+        self.clear()
+        for text, data in items:
+            self.addItem(text, data)
+        self.insertSeparator(len(items) - 1)
+        self.setCurrentIndex(current)
+
+    def _on_activated(self, index: int) -> None:
+        chosen = self.itemData(index)
+        if chosen == self.CHOOSE:
+            chosen = self._ask_file()
+            self._shown = None              # the list shows "Choose a file…": put the real choice back
+            if chosen:
+                self.session.use_reference_file(chosen)
+        elif chosen is None:
+            self.session.reference_loading = ""
+            self.session.update_settings(eq_match=False)
+        elif chosen != self.session.reference_loading:
+            self.session.reference_loading = ""
+            self.session.update_settings(eq_match=True, eq_reference=chosen)
+        self.refresh()
+
+    def _ask_file(self) -> str:
+        other = self.session.reference_file
+        folder = str(Path(other.path).parent) if other is not None else self.session.app_settings.last_folder
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose a Reference Track", folder,
+            "Audio files (*.wav *.flac *.mp3 *.ogg *.aif *.aiff);;All files (*)")
+        return path
+
+
 class SuggestionBox(QFrame):
-    """One suggested fix: what is wrong, what accepting it does, and the choice."""
+    """One suggested fix: its title and choice, and when open, what is wrong and what accepting it does."""
+
+    toggled = Signal(str)       # fix kind
+    chosen = Signal()
 
     def __init__(self, session: Session, engine: PlaybackEngine, uid: int, suggestion: Suggestion,
                  choice: str | None) -> None:
@@ -987,16 +1072,37 @@ class SuggestionBox(QFrame):
         self.session, self.engine = session, engine
         self.uid, self.suggestion = uid, suggestion
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(6)
+        layout.setContentsMargins(10, 4, 6, 4)
+        layout.setSpacing(4)
         head = QHBoxLayout()
-        head.addWidget(label(suggestion.title, name="SuggestionTitle"), 1)
+        head.setSpacing(6)
+        self.title = QToolButton()
+        self.title.setObjectName("SuggestionTitle")
+        self.title.setText(suggestion.title)
+        self.title.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.title.setIconSize(QSize(12, 12))
+        self.title.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.title.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.title.setToolTip(tip("fix_details"))
+        self.title.clicked.connect(lambda: self.toggled.emit(suggestion.kind))
+        head.addWidget(self.title, 1)
         if choice:
             head.addWidget(Chip("Will be applied", "after") if choice == "accepted" else Chip("Ignored"))
+            undo = button("Undo", "ghost", tip_key="fix_undo")
+            undo.clicked.connect(lambda: self._choose(None))
+            head.addWidget(undo)
+        else:
+            apply = button("Apply", tip_key="fix_apply")
+            apply.clicked.connect(lambda: self._choose("accepted"))
+            head.addWidget(apply)
         layout.addLayout(head)
-        if choice != "ignored":
-            layout.addWidget(label(suggestion.problem, wrap=True, name="NoticeText"))
-            layout.addWidget(label(suggestion.action, "faint", wrap=True))
+
+        self.details = QWidget()
+        details = QVBoxLayout(self.details)
+        details.setContentsMargins(4, 0, 4, 2)
+        details.setSpacing(6)
+        details.addWidget(label(suggestion.problem, wrap=True, name="NoticeText"))
+        details.addWidget(label(suggestion.action, "faint", wrap=True))
         row = QHBoxLayout()
         row.setSpacing(8)
         self.listen = button("Listen", "ghost", "ph.headphones", "fix_listen")
@@ -1004,39 +1110,39 @@ class SuggestionBox(QFrame):
         self.listen.setVisible(choice != "ignored")
         row.addWidget(self.listen)
         row.addStretch(1)
-        if choice:
-            undo = button("Undo", "ghost", tip_key="fix_undo")
-            undo.clicked.connect(lambda: self._choose(None))
-            row.addWidget(undo)
-        else:
+        if not choice:
             ignore = button("Ignore", "ghost", tip_key="fix_ignore")
             ignore.clicked.connect(lambda: self._choose("ignored"))
-            apply = button("Apply", tip_key="fix_apply")
-            apply.clicked.connect(lambda: self._choose("accepted"))
             row.addWidget(ignore)
-            row.addWidget(apply)
-        layout.addLayout(row)
+        details.addLayout(row)
         self.compare = SegmentedControl([("original", "Without fix"), ("mastered", "With fix")], "fix_compare")
         self.compare.changed.connect(engine.set_version)
-        layout.addWidget(self.compare, 0, Qt.AlignmentFlag.AlignHCenter)
+        details.addWidget(self.compare, 0, Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self.details)
+        self.set_open(False)
         self.sync()
+
+    def set_open(self, opened: bool) -> None:
+        self.title.setIcon(theme.icon("ph.caret-down-bold" if opened else "ph.caret-right-bold", "text_muted"))
+        self.details.setVisible(opened)
 
     def _choose(self, choice: str | None) -> None:
         self.engine.stop_audition()
+        self.chosen.emit()
         self.session.choose_fix(self.uid, self.suggestion.kind, choice)
 
-    def _active(self) -> bool:
+    def is_active(self) -> bool:
         a = self.engine.audition
         return a is not None and (a.uid, a.kind) == (self.uid, self.suggestion.kind)
 
     def _toggle_audition(self) -> None:
-        if self._active():
+        if self.is_active():
             self.engine.stop_audition()
         else:
-            self.engine.start_audition(self.suggestion.kind, self.session.settings.style, self.suggestion.listen_at_s)
+            self.engine.start_audition(self.suggestion.kind, self.suggestion.listen_at_s)
 
     def sync(self) -> None:
-        active = self._active()
+        active = self.is_active()
         playable = self.engine.ready and self.engine.track is not None and self.engine.track.uid == self.uid
         self.listen.setEnabled(active or playable)
         self.listen.setText("Listen" if not active else "Stop" if self.engine.audition_ready else "Preparing…")
@@ -1046,24 +1152,52 @@ class SuggestionBox(QFrame):
 
 
 class SuggestionsCard(Card):
-    """Suggested fixes for the selected track. Nothing is applied unless the user accepts it."""
+    """Suggested fixes for the selected track. Nothing is applied unless the user accepts it.
 
-    def __init__(self, session: Session, engine: PlaybackEngine) -> None:
+    One suggestion is open at a time: the first undecided one, or the one the user picked.
+    """
+
+    NONE_OPEN = ""
+
+    def __init__(self, session: Session, engine: PlaybackEngine, in_advanced: bool = False) -> None:
         super().__init__("Suggestions", "suggestions")
         self.session, self.engine = session, engine
         self._shown: tuple | None = None
+        self._open: str | None = None           # fix kind, NONE_OPEN, or None for the first undecided one
+        self._open_uid = -1
         self.boxes: list[SuggestionBox] = []
-        style_row = QHBoxLayout()
-        style_row.addWidget(label("Music style", "muted"))
-        self.style_choice = QComboBox()
-        for key, text in STYLES.items():
-            self.style_choice.addItem(text, key)
-        self.style_choice.setToolTip(tip("music_style"))
-        self.style_choice.activated.connect(self._on_style)
-        style_row.addWidget(self.style_choice, 1)
-        self.body.addLayout(style_row)
+        self.reference = ReferencePicker(session)
+        reference_row = QHBoxLayout()
+        reference_row.setSpacing(theme.SPACE["sm"])
+        reference_row.addWidget(label("Reference", "muted"))
+        reference_row.addWidget(self.reference, 1)
+        reference_row.addWidget(InfoDot("eq_reference"))
+        self.body.addLayout(reference_row)
+        self.loudness_row = QWidget()
+        loudness_row = QHBoxLayout(self.loudness_row)
+        loudness_row.setContentsMargins(0, 0, 0, 0)
+        self.reference_loudness = label("", "muted", wrap=True)
+        self.aim = button("", "link", tip_key="reference_loudness")
+        self.aim.clicked.connect(self._on_aim)
+        loudness_row.addWidget(self.reference_loudness, 1)
+        loudness_row.addWidget(self.aim)
+        self.body.addWidget(self.loudness_row)
+        self._in_advanced = in_advanced     # adds a setting, and leaves room for the adjustments below
+        self.strength = QSlider(Qt.Orientation.Horizontal)
+        self.strength.setRange(0, 100)
+        self.strength.setToolTip(tip("eq_strength"))
+        self.strength.valueChanged.connect(lambda v: session.update_settings(eq_strength=v / 100.0))
+        self.strength_value = label("", "muted")
+        self.strength_value.setMinimumWidth(40)
+        self.strength_row = QWidget()
+        strength_row = QHBoxLayout(self.strength_row)
+        strength_row.setContentsMargins(0, 0, 0, 0)
+        strength_row.addWidget(label("Match strength", "muted"))
+        strength_row.addWidget(self.strength, 1)
+        strength_row.addWidget(self.strength_value)
+        self.body.addWidget(self.strength_row)
         self.content = QVBoxLayout()
-        self.content.setSpacing(8)
+        self.content.setSpacing(6)
         self.body.addLayout(self.content)
         for signal in (session.selectionChanged, session.trackChanged, session.settingsChanged,
                        session.tracksChanged, session.busyChanged):
@@ -1072,9 +1206,49 @@ class SuggestionsCard(Card):
         engine.auditionChanged.connect(self._sync_boxes)
         self.refresh()
 
-    def _on_style(self, _index: int) -> None:
-        self.engine.stop_audition()
-        self.session.set_style(self.style_choice.currentData())
+    def _on_toggled(self, kind: str) -> None:
+        box = next(b for b in self.boxes if b.suggestion.kind == kind)
+        self._open = self.NONE_OPEN if not box.details.isHidden() else kind
+        self._sync_open()
+
+    def _on_chosen(self) -> None:
+        self._open = None           # move on to the next undecided suggestion
+
+    def _sync_open(self) -> None:
+        choices = self.session.track(self._open_uid).fix_choices if self.boxes else {}
+        opened = self._open
+        if opened is None and self._leaves_room():
+            opened = self.NONE_OPEN
+        elif opened is None:
+            opened = next((b.suggestion.kind for b in self.boxes if b.suggestion.kind not in choices), self.NONE_OPEN)
+        for box in self.boxes:
+            box.set_open(box.suggestion.kind == opened)
+
+    def _aimed(self) -> bool:
+        s = self.session.settings
+        return not s.auto_target and abs(s.target_lufs - (self.session.reference_target() or 0.0)) < 0.05
+
+    def _on_aim(self) -> None:
+        if self._aimed():
+            self.session.update_settings(auto_target=True)
+        else:
+            self.session.update_settings(target_lufs=self.session.reference_target())
+
+    def _sync_reference_loudness(self) -> None:
+        """Offer the loudness of the reference as the target, saying so when it costs some punch."""
+        level, target, clean = self.session.reference_lufs(), self.session.reference_target(), self.session.clean_target()
+        self.loudness_row.setVisible(level is not None and clean is not None)
+        if self.loudness_row.isHidden():
+            return
+        text = f"It plays at {level:.1f} LUFS."
+        if target > clean + 0.5:
+            text += f" Your songs reach {clean:g} without losing punch."
+        self.reference_loudness.setText(text)
+        self.aim.setText("Back to automatic" if self._aimed() else f"Aim for {target:g}")
+
+    def _leaves_room(self) -> bool:
+        """In Advanced mode, the adjustments appear below once the track is mastered."""
+        return self._in_advanced and self.session.can_adjust(self.session.selected())
 
     def _sync_boxes(self) -> None:
         for box in self.boxes:
@@ -1082,30 +1256,155 @@ class SuggestionsCard(Card):
 
     def refresh(self, *_args) -> None:
         s = self.session
-        self.style_choice.setCurrentIndex(max(0, self.style_choice.findData(s.settings.style)))
         self.setEnabled(not s.busy)
+        self._sync_reference_loudness()
+        self.strength_row.setVisible(self._in_advanced and s.settings.eq_match)
+        self.strength.blockSignals(True)
+        self.strength.setValue(int(round(s.settings.eq_strength * 100)))
+        self.strength.blockSignals(False)
+        self.strength_value.setText(f"{self.strength.value()}%")
         track = s.selected()
-        self.setVisible(track is not None and track.usable)
         if track is None or not track.usable:
             suggestions, warnings, choices = [], [], {}
+            empty = ("Add your songs to see what could be improved." if track is None else
+                     "Analyzing this track…" if track.status == "analyzing" else "This file can’t be mastered.")
         else:
             suggestions, warnings, choices = s.suggestions(track), s.mix_warnings(track), track.fix_choices
+            empty = "Nothing to fix in this track."
         # Progress updates arrive many times per second: rebuild only when the content changes.
-        shown = (s.selected_uid, tuple(suggestions), tuple(warnings), tuple(sorted(choices.items())))
+        shown = (s.selected_uid, tuple(suggestions), tuple(warnings), tuple(sorted(choices.items())), empty, self._leaves_room())
         if shown == self._shown:
             return
         self._shown = shown
+        if s.selected_uid != self._open_uid:
+            self._open, self._open_uid = None, s.selected_uid
         while self.content.count():
             widget = self.content.takeAt(0).widget()
             widget.hide()              # deleteLater only runs on the next event loop pass
             widget.deleteLater()
         self.boxes = [SuggestionBox(s, self.engine, s.selected_uid, x, choices.get(x.kind)) for x in suggestions]
         for box in self.boxes:
+            box.toggled.connect(self._on_toggled)
+            box.chosen.connect(self._on_chosen)
             self.content.addWidget(box)
+        self._sync_open()
         if not suggestions:
-            self.content.addWidget(label("Nothing to fix in this track.", "faint", wrap=True))
+            self.content.addWidget(label(empty, "faint", wrap=True))
         for text in warnings:
             self.content.addWidget(Notice(text, "warn"))
+
+
+class AdjustCard(Card):
+    """Changes made by ear on one mastered track: heard first, then saved over its mastered file."""
+
+    STEP_DB = 0.5
+    RENDER_DELAY_MS = 250           # after the last movement of a slider
+    ROWS = (("volume_db", "Volume", ADJUST_VOLUME_RANGE), ("bass_db", "Bass", ADJUST_TONE_RANGE),
+            ("treble_db", "Treble", ADJUST_TONE_RANGE))
+
+    def __init__(self, session: Session, engine: PlaybackEngine, player_in_view: bool = False) -> None:
+        super().__init__("Adjust this track", "adjust")
+        self._player_in_view = player_in_view       # it already has a switch between the versions
+        self.session, self.engine = session, engine
+        self.reset = button("Reset", "link", tip_key="adjust_reset")
+        self.reset.clicked.connect(self._on_reset)
+        self.header.addWidget(self.reset)
+        self.hint = label("", "faint", wrap=True)
+        self.body.addWidget(self.hint)
+        self.controls = QWidget()
+        column = QVBoxLayout(self.controls)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(4)
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(theme.SPACE["sm"])
+        grid.setVerticalSpacing(4)
+        self.sliders: dict[str, QSlider] = {}
+        self.values: dict[str, QLabel] = {}
+        for row, (name, text, (low, high)) in enumerate(self.ROWS):
+            slider = QSlider(Qt.Orientation.Horizontal)
+            slider.setRange(round(low / self.STEP_DB), round(high / self.STEP_DB))
+            slider.setToolTip(tip(f"adjust_{name.removesuffix('_db')}"))
+            slider.valueChanged.connect(lambda steps, n=name: self._on_moved(n, steps * self.STEP_DB))
+            value = label("", "muted")
+            value.setMinimumWidth(56)
+            value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            grid.addWidget(label(text, "muted"), row, 0)
+            grid.addWidget(slider, row, 1)
+            grid.addWidget(value, row, 2)
+            self.sliders[name], self.values[name] = slider, value
+        column.addLayout(grid)
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        self.listen = button("Listen", "ghost", "ph.headphones", "adjust_listen")
+        self.listen.clicked.connect(self._toggle_audition)
+        self.compare = SegmentedControl([("original", "Current"), ("mastered", "Adjusted")], "adjust_compare")
+        self.compare.changed.connect(engine.set_version)
+        self.apply = button("Apply", tip_key="adjust_apply")
+        self.apply.clicked.connect(session.apply_adjustments)
+        actions.addWidget(self.listen)
+        actions.addStretch(1)
+        actions.addWidget(self.apply)
+        column.addLayout(actions)
+        column.addWidget(self.compare, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.body.addWidget(self.controls)
+        self._render = QTimer(self)
+        self._render.setSingleShot(True)
+        self._render.setInterval(self.RENDER_DELAY_MS)
+        self._render.timeout.connect(engine.render_adjustment)
+        for signal in (session.selectionChanged, session.trackChanged, session.tracksChanged, session.busyChanged,
+                       session.adjustmentChanged):
+            signal.connect(self.refresh)
+        engine.sourceChanged.connect(self._sync_audition)
+        engine.auditionChanged.connect(self._sync_audition)
+        self.refresh()
+
+    def _on_moved(self, name: str, value: float) -> None:
+        self.session.set_adjustment(self.session.selected_uid, **{name: value})
+        if self.engine.adjusting:
+            self.engine.preview_adjustment(self.session.selected().adjustment)
+            self._render.start()
+
+    def _on_reset(self) -> None:
+        for slider in self.sliders.values():
+            slider.setValue(0)
+
+    def _toggle_audition(self) -> None:
+        track = self.session.selected()
+        if self.engine.adjusting:
+            self.engine.stop_audition()
+        elif track is not None and self.session.can_adjust(track):
+            self.engine.start_adjustment(track.recipe, track.adjustment)
+
+    def refresh(self, *_args) -> None:
+        s = self.session
+        track = s.selected()
+        adjustable = s.can_adjust(track)
+        self.controls.setVisible(adjustable)
+        self.hint.setVisible(not adjustable)
+        self.hint.setText("Once your album is mastered, you can fine-tune the songs that stand out here.")
+        self.setEnabled(not s.busy)
+        adjustment = track.adjustment if track is not None else TrackAdjustment()
+        self.reset.setVisible(adjustable and adjustment != TrackAdjustment())
+        for name, slider in self.sliders.items():
+            value = getattr(adjustment, name)
+            slider.blockSignals(True)
+            slider.setValue(round(value / self.STEP_DB))
+            slider.blockSignals(False)
+            self.values[name].setText(f"{value:+.1f} dB" if value else "0 dB")
+        unsaved = len(s.unsaved_adjustments())
+        self.apply.setEnabled(unsaved > 0)
+        self.apply.setText(f"Apply to {unsaved} tracks" if unsaved > 1 else "Apply")
+        self._sync_audition()
+
+    def _sync_audition(self) -> None:
+        active = self.engine.adjusting
+        track = self.session.selected()
+        playable = self.engine.has_mastered() and self.engine.track is track
+        self.listen.setEnabled(active or playable)
+        self.listen.setText("Listen" if not active else "Stop" if self.engine.audition_ready else "Preparing…")
+        self.listen.setIcon(theme.icon("ph.stop-fill" if active else "ph.headphones", "text_muted", active="text"))
+        self.compare.setVisible(active and self.engine.audition_ready and not self._player_in_view)
+        self.compare.set_current(self.engine.version)
 
 
 class SummaryCard(Card):
@@ -1176,7 +1475,7 @@ class SummaryCard(Card):
                 self.content.addWidget(Notice("This is a preview: no file was saved yet.", "info"))
             return
         a = track.analysis
-        target = self.session.settings.target_lufs
+        target = self.session.track_target(track)
         lufs = a.measurements.lufs
         if math.isfinite(lufs):
             gap = target - lufs
@@ -1227,12 +1526,15 @@ class LoudnessCard(Card):
 
     def refresh(self) -> None:
         track = self.session.selected()
-        target = self.session.settings.target_lufs
+        target = self.session.track_target(track) if track else self.session.settings.target_lufs
         before = track.analysis.measurements.lufs if track and track.analysis else None
         after = track.result.after.lufs if track and track.result and track.result.ok else None
         shown = after if after is not None else before
         self.value.setText(fmt_lufs(shown, unit=False))
         self.verdict.setText(loudness_phrase(shown, target) if track else "No track selected")
+        if after is not None and track.result.adjustment.volume_db:
+            volume = track.result.adjustment.volume_db
+            self.verdict.setText(f"{abs(volume):g} dB {'louder' if volume > 0 else 'quieter'} than the target, by your choice")
         if after is not None:
             self.compare.setText(f"Original {fmt_lufs(before)}  →  Mastered {fmt_lufs(after)}")
         elif before is not None:
@@ -1305,196 +1607,120 @@ class TrackHeader(QWidget):
 BIT_DEPTH_LABELS = {"PCM_16": "16-bit (CD)", "PCM_24": "24-bit", "PCM_32": "32-bit", "FLOAT": "32-bit float"}
 
 
-class AdvancedSettingsPanel(CollapsibleSection):
-    """Every optional setting, closed by default so beginners aren't confronted with it."""
+class SettingsCard(Card):
+    """Every optional setting, compact enough to stay in view beside the rest."""
 
-    hardwareToggled = Signal(bool)
     savePresetRequested = Signal()
     loadPresetRequested = Signal()
 
-    def __init__(self, session: Session, hardware_acceleration: bool) -> None:
-        super().__init__("Advanced Settings", expanded=False)
+    def __init__(self, session: Session) -> None:
+        super().__init__("Settings")
         self.session = session
         self._syncing = False
-        c = self.content_layout
+        reset = button("Reset", "link", tip_key="reset_settings")
+        reset.clicked.connect(session.reset_settings)
+        self.header.addWidget(reset)
 
-        # Loudness
-        c.addWidget(label("LOUDNESS", name="GroupTitle"))
-        form = self._form()
-        self.target = QDoubleSpinBox()
-        self.target.setRange(*TARGET_LUFS_RANGE)
-        self.target.setSingleStep(0.5)
-        self.target.setDecimals(1)
-        self.target.setSuffix(" LUFS")
-        self.target.setToolTip(tip("target_lufs"))
-        self.target.valueChanged.connect(lambda v: self._set(target_lufs=float(v)))
-        form.addRow(self._row_label("Target", "target_lufs"), self.target)
-        self.ceiling = QDoubleSpinBox()
-        self.ceiling.setRange(*CEILING_RANGE)
-        self.ceiling.setSingleStep(0.1)
-        self.ceiling.setDecimals(1)
-        self.ceiling.setSuffix(" dBTP")
-        self.ceiling.setToolTip(tip("ceiling"))
-        self.ceiling.valueChanged.connect(lambda v: self._set(ceiling_dbtp=float(v)))
-        form.addRow(self._row_label("Peak ceiling", "ceiling"), self.ceiling)
-        c.addLayout(form)
+        self.target = self._spin(TARGET_LUFS_RANGE, 0.5, " LUFS", "target_lufs", "target_lufs")
+        self.ceiling = self._spin(CEILING_RANGE, 0.1, " dBTP", "ceiling", "ceiling_dbtp")
+        levels = QGridLayout()
+        levels.setHorizontalSpacing(theme.SPACE["sm"])
+        levels.setVerticalSpacing(theme.SPACE["xs"])
+        self.auto = QCheckBox("Auto loudness")
+        self.auto.setToolTip(tip("auto_target"))
+        self.auto.toggled.connect(lambda on: self._set(auto_target=on))
+        ceiling_caption = label("Peak ceiling", "muted")
+        ceiling_caption.setToolTip(tip("ceiling"))
+        for column, (caption, field) in enumerate(((self.auto, self.target), (ceiling_caption, self.ceiling))):
+            levels.addWidget(caption, 0, column)
+            levels.addWidget(field, 1, column)
+            levels.setColumnStretch(column, 1)
+        self.body.addLayout(levels)
+        self.keep_differences = QCheckBox("Keep level differences between songs")
+        self.keep_differences.setToolTip(tip("keep_differences"))
+        self.keep_differences.toggled.connect(lambda on: self._set(keep_differences=on))
+        self.body.addWidget(self.keep_differences)
 
-        # Tone
-        c.addWidget(label("TONE MATCHING", name="GroupTitle"))
-        self.eq = QCheckBox("Match tone to a reference track")
-        self.eq.setToolTip(tip("eq_match"))
-        self.eq.toggled.connect(lambda on: self._set(eq_match=on))
-        c.addWidget(self.eq)
-        form = self._form()
-        self.reference = QComboBox()
-        self.reference.setToolTip(tip("eq_reference"))
-        self.reference.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.reference.setMinimumContentsLength(12)
-        self.reference.currentIndexChanged.connect(self._on_reference)
-        form.addRow(self._row_label("Reference", "eq_reference"), self.reference)
-        strength_row = QHBoxLayout()
-        self.strength = QSlider(Qt.Orientation.Horizontal)
-        self.strength.setRange(0, 100)
-        self.strength.setToolTip(tip("eq_strength"))
-        self.strength_value = label("", "muted")
-        self.strength_value.setMinimumWidth(40)
-        self.strength.valueChanged.connect(self._on_strength)
-        strength_row.addWidget(self.strength, 1)
-        strength_row.addWidget(self.strength_value)
-        form.addRow(self._row_label("Strength", "eq_strength"), strength_row)
-        c.addLayout(form)
-
-        # Spacing
-        c.addWidget(label("TRACK SPACING", name="GroupTitle"))
-        self.spacing = QCheckBox("Even out gaps between tracks")
+        self.spacing = QCheckBox("Even out gaps")
         self.spacing.setToolTip(tip("even_spacing"))
         self.spacing.toggled.connect(lambda on: self._set(even_spacing=on))
-        c.addWidget(self.spacing)
-        form = self._form()
-        self.gap = QDoubleSpinBox()
-        self.gap.setRange(*GAP_RANGE)
-        self.gap.setSingleStep(0.1)
-        self.gap.setDecimals(1)
-        self.gap.setSuffix(" s")
-        self.gap.setToolTip(tip("gap"))
-        self.gap.valueChanged.connect(lambda v: self._set(gap_s=float(v)))
-        form.addRow(self._row_label("Gap", "gap"), self.gap)
-        c.addLayout(form)
+        self.gap = self._spin(GAP_RANGE, 0.1, " s", "gap", "gap_s")
+        self._row(self.spacing, self.gap)
 
         # Output
-        c.addWidget(label("OUTPUT", name="GroupTitle"))
-        self.force_depth = QCheckBox("Use the same bit depth for all files")
+        self.force_depth = QCheckBox("Same bit depth")
         self.force_depth.setToolTip(tip("bit_depth_override"))
         self.force_depth.toggled.connect(self._on_depth)
-        c.addWidget(self.force_depth)
-        form = self._form()
         self.depth = QComboBox()
         for subtype in OUTPUT_SUBTYPE_CHOICES:
             self.depth.addItem(BIT_DEPTH_LABELS[subtype], subtype)
         self.depth.setToolTip(tip("bit_depth_override"))
         self.depth.currentIndexChanged.connect(self._on_depth)
-        form.addRow(self._row_label("Bit depth", "bit_depth_override"), self.depth)
-        c.addLayout(form)
-        self.beside = QRadioButton("Next to the originals, in a “mastered” folder")
-        self.custom = QRadioButton("In a folder I choose")
+        self._row(self.force_depth, self.depth)
+        self.report = QCheckBox("Save a PDF report with the songs")
+        self.report.setToolTip(tip("save_report"))
+        self.report.toggled.connect(lambda on: self._syncing or session.set_save_report(on))
+        self.beside = QRadioButton("Save in a “mastered” folder")
+        self.custom = QRadioButton("Save in a folder I choose")
         for radio in (self.beside, self.custom):
             radio.setToolTip(tip("output_folder"))
         self.beside.toggled.connect(lambda on: on and self._set(output_dir=None))
         self.custom.toggled.connect(self._on_custom_folder)
-        c.addWidget(self.beside)
-        c.addWidget(self.custom)
-        folder_row = QHBoxLayout()
-        folder_row.setContentsMargins(26, 0, 0, 0)
-        self.folder_label = label("", "faint", wrap=True)
-        self.folder_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.choose_folder = button("Choose…", "ghost", "ph.folder-open", "output_folder")
+        self.choose_folder = button("Choose…", "ghost", tip_key="output_folder")
         self.choose_folder.clicked.connect(self._choose_folder)
-        folder_row.addWidget(self.folder_label, 1)
+        self.body.addWidget(self.beside)
+        folder_row = QHBoxLayout()
+        folder_row.addWidget(self.custom, 1)
         folder_row.addWidget(self.choose_folder)
-        c.addLayout(folder_row)
+        self.body.addLayout(folder_row)
+        self.folder_label = label("", "faint")
+        self.folder_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.body.addWidget(self.folder_label)
+        self.body.addWidget(self.report)
 
         # Album details
-        c.addWidget(label("ALBUM DETAILS", name="GroupTitle"))
-        form = self._form()
         self.album = QLineEdit()
         self.album.setPlaceholderText("Album title")
-        self.album.setToolTip(tip("album_details"))
         self.album.editingFinished.connect(lambda: self._set(album=self.album.text().strip()))
-        form.addRow(self._row_label("Album", "album_details"), self.album)
         self.album_artist = QLineEdit()
-        self.album_artist.setPlaceholderText("Artist name")
-        self.album_artist.setToolTip(tip("album_details"))
+        self.album_artist.setPlaceholderText("Album artist")
         self.album_artist.editingFinished.connect(lambda: self._set(album_artist=self.album_artist.text().strip()))
-        form.addRow(self._row_label("Artist", "album_details"), self.album_artist)
-        c.addLayout(form)
+        for field in (self.album, self.album_artist):
+            field.setToolTip(tip("album_details"))
+        self._row(self.album, self.album_artist)
 
-        # Presets and display
-        c.addWidget(label("PRESETS", name="GroupTitle"))
-        preset_row = QHBoxLayout()
-        save = button("Save Preset…", icon_name="ph.floppy-disk", tip_key="save_preset")
-        load = button("Load Preset…", icon_name="ph.download-simple", tip_key="load_preset")
+        # Presets
+        save = button("Save Preset…", tip_key="save_preset")
+        load = button("Load Preset…", tip_key="load_preset")
         save.clicked.connect(self.savePresetRequested)
         load.clicked.connect(self.loadPresetRequested)
-        preset_row.addWidget(save)
-        preset_row.addWidget(load)
-        preset_row.addStretch(1)
-        c.addLayout(preset_row)
-
-        c.addWidget(label("DISPLAY", name="GroupTitle"))
-        self.hardware = QCheckBox("Hardware acceleration")
-        self.hardware.setToolTip(tip("hardware_acceleration"))
-        self.hardware.setChecked(hardware_acceleration)
-        self.hardware.toggled.connect(self.hardwareToggled)
-        c.addWidget(self.hardware)
-        reset = button("Reset to defaults", "link", tip_key="reset_settings")
-        reset.clicked.connect(session.reset_settings)
-        c.addWidget(reset, 0, Qt.AlignmentFlag.AlignLeft)
+        self._row(save, load)
 
         session.settingsChanged.connect(self.refresh)
-        session.tracksChanged.connect(self.refresh)
-        session.trackChanged.connect(self._on_track_changed)
-        session.busyChanged.connect(lambda busy: self.content.setEnabled(not busy))
+        session.busyChanged.connect(lambda busy: self.setEnabled(not busy))
         self.refresh()
 
-    @staticmethod
-    def _form() -> QFormLayout:
-        form = QFormLayout()
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setHorizontalSpacing(12)
-        form.setVerticalSpacing(8)
-        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        return form
+    def _spin(self, limits: tuple[float, float], step: float, suffix: str, tip_key: str, setting: str) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox()
+        spin.setRange(*limits)
+        spin.setSingleStep(step)
+        spin.setDecimals(1)
+        spin.setSuffix(suffix)
+        spin.setToolTip(tip(tip_key))
+        spin.valueChanged.connect(lambda v: self._set(**{setting: float(v)}))
+        return spin
 
-    @staticmethod
-    def _row_label(text: str, tip_key: str) -> QLabel:
-        w = label(text, "muted")
-        w.setToolTip(tip(tip_key))
-        w.setMinimumWidth(88)
-        return w
+    def _row(self, left: QWidget, right: QWidget) -> None:
+        """Two controls sharing the width equally."""
+        row = QHBoxLayout()
+        row.setSpacing(theme.SPACE["sm"])
+        row.addWidget(left, 1)
+        row.addWidget(right, 1)
+        self.body.addLayout(row)
 
     def _set(self, **changes) -> None:
         if not self._syncing:
             self.session.update_settings(**changes)
-
-    def _on_track_changed(self, _uid: int) -> None:
-        # Titles can change after analysis (tags); keep the reference list readable.
-        if self.reference.count() != len(self.session.tracks):
-            self.refresh()
-        else:
-            for i, track in enumerate(self.session.tracks):
-                text = f"{track.track_number}. {track.title}"
-                if self.reference.itemText(i) != text:
-                    self.reference.setItemText(i, text)
-
-    def _on_reference(self, index: int) -> None:
-        path = self.reference.itemData(index)
-        if path:
-            self._set(eq_reference=path)
-
-    def _on_strength(self, value: int) -> None:
-        self.strength_value.setText(f"{value}%")
-        self._set(eq_strength=value / 100.0)
 
     def _on_depth(self, *_args) -> None:
         self.depth.setEnabled(self.force_depth.isChecked())
@@ -1515,20 +1741,13 @@ class AdvancedSettingsPanel(CollapsibleSection):
     def refresh(self) -> None:
         s = self.session.settings
         self._syncing = True
+        self.auto.setChecked(s.auto_target)
         self.target.setValue(s.target_lufs)
+        self.target.setEnabled(not s.auto_target)
+        self.keep_differences.setChecked(s.keep_differences)
         self.ceiling.setValue(s.ceiling_dbtp)
-        self.eq.setChecked(s.eq_match)
-        self.reference.clear()
-        for track in self.session.tracks:
-            self.reference.addItem(f"{track.track_number}. {track.title}", track.path)
-        ref = self.session.reference_track()
-        if ref is not None:
-            self.reference.setCurrentIndex(self.session.index_of(ref.uid))
-        self.reference.setEnabled(s.eq_match and bool(self.session.tracks))
-        self.strength.setValue(int(round(s.eq_strength * 100)))
-        self.strength_value.setText(f"{self.strength.value()}%")
-        self.strength.setEnabled(s.eq_match)
         self.spacing.setChecked(s.even_spacing)
+        self.report.setChecked(self.session.app_settings.save_report)
         self.gap.setValue(s.gap_s)
         self.gap.setEnabled(s.even_spacing)
         self.force_depth.setChecked(s.output_subtype is not None)
@@ -1538,7 +1757,8 @@ class AdvancedSettingsPanel(CollapsibleSection):
         self.custom.setChecked(bool(s.output_dir))
         self.beside.setChecked(not s.output_dir)
         self.choose_folder.setEnabled(bool(s.output_dir))
-        self.folder_label.setText(s.output_dir or "Each file’s own folder › mastered")
+        self.folder_label.setText(s.output_dir or "")
+        self.folder_label.setVisible(bool(s.output_dir))
         self.folder_label.setToolTip(s.output_dir or "")
         if not self.album.hasFocus():
             self.album.setText(s.album)
@@ -1546,21 +1766,16 @@ class AdvancedSettingsPanel(CollapsibleSection):
             self.album_artist.setText(s.album_artist)
         self._syncing = False
 
-    def set_hardware_checked(self, on: bool) -> None:
-        self.hardware.blockSignals(True)
-        self.hardware.setChecked(on)
-        self.hardware.blockSignals(False)
-
 
 # ---------------------------------------------------------------------------
 # Player
 # ---------------------------------------------------------------------------
 
 class PlayerCard(Card):
-    """Transport controls with a seamless Original / Mastered switch."""
+    """Transport controls with a seamless Original / Mastered switch, in a bar under the plots."""
 
     def __init__(self, engine: PlaybackEngine, session: Session) -> None:
-        super().__init__("Listen", "player")
+        super().__init__()
         self.engine = engine
         self.session = session
         self.play = button("", "round", tip_key="play")
@@ -1572,12 +1787,11 @@ class PlayerCard(Card):
         self.time.setFont(theme.font("small", tabular=True))
         self.ab = SegmentedControl([("original", "Original"), ("mastered", "Mastered")], "ab_toggle")
         self.ab.changed.connect(engine.set_version)
-        self.header.addWidget(self.ab)
         top = QHBoxLayout()
-        top.setSpacing(8)
+        top.setSpacing(12)
         top.addWidget(self.play)
         top.addWidget(self.stop)
-        top.addWidget(self.time, 1)
+        top.addWidget(self.time)
         # A click anywhere on the bar jumps there (see theme.AppStyle), then dragging continues.
         self.position = QSlider(Qt.Orientation.Horizontal)
         self.position.setRange(0, 1000)
@@ -1594,19 +1808,22 @@ class PlayerCard(Card):
         self.volume = QSlider(Qt.Orientation.Horizontal)
         self.volume.setRange(0, 100)
         self.volume.setValue(int(engine.volume * 100))
-        self.volume.setMaximumWidth(112)
+        self.volume.setFixedWidth(80)
         self.volume.setToolTip(tip("volume"))
         self.volume.valueChanged.connect(lambda v: engine.set_volume(v / 100.0))
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
-        bottom.addWidget(self.match, 1)
-        bottom.addWidget(speaker)
-        bottom.addWidget(self.volume)
+        bottom.addWidget(self.ab)
+        bottom.addStretch(1)
+        bottom.addWidget(self.match)
+        self.position.setMinimumWidth(120)
+        top.addWidget(self.position, 1)
+        top.addWidget(speaker)
+        top.addWidget(self.volume)
         # Explains why the versions can sound alike once their volume is matched.
         self.hint = label("", "faint", wrap=True)
         self.hint.hide()
         self.body.addLayout(top)
-        self.body.addWidget(self.position)
         self.body.addLayout(bottom)
         self.body.addWidget(self.hint)
         engine.stateChanged.connect(self._on_state)
@@ -1623,7 +1840,10 @@ class PlayerCard(Card):
         ready = self.engine.ready
         for w in (self.play, self.stop, self.position):
             w.setEnabled(ready)
-        self.ab.set_text("mastered", "With fix" if self.engine.audition_ready else "Mastered")
+        adjusting = self.engine.adjusting and self.engine.audition_ready
+        self.ab.set_text("original", "Current" if adjusting else "Original")
+        self.ab.set_text("mastered", "Adjusted" if adjusting else "With fix" if self.engine.audition_ready else "Mastered")
+        self.match.setEnabled(not adjusting)
         self.ab.set_enabled_key("mastered", self.engine.has_mastered())
         self.ab.set_current(self.engine.version)
         self.ab.setToolTip(tip("ab_toggle" if self.engine.has_mastered() else "ab_unavailable"))
