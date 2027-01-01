@@ -91,7 +91,8 @@ def settings_lines(settings: MasteringSettings) -> list[str]:
     output = "each file keeps its own bit depth and sample rate" if not settings.output_subtype else \
         f"all files converted to {SUBTYPES[settings.output_subtype][0]} (dithered when reduced), sample rates kept"
     lines = [
-        f"Loudness target {settings.target_lufs:g} LUFS, true-peak ceiling {settings.ceiling_dbtp:g} dBTP",
+        "Level differences between songs: " + ("kept as in the mixes" if settings.keep_differences else "evened out"),
+        f"Loudness target {settings.target_lufs:g} LUFS{' (chosen for this album)' if settings.auto_target else ''}, true-peak ceiling {settings.ceiling_dbtp:g} dBTP",
         f"Tone matching: {'on, reference ' + Path(settings.eq_reference).stem + f', strength {settings.eq_strength:.0%}' if settings.eq_match and settings.eq_reference else 'off'}",
         f"Track spacing: {f'{settings.gap_s:g} s between tracks' if settings.even_spacing else 'left as is'}",
         f"Output: {output}",
@@ -194,8 +195,8 @@ def export_pdf(path: str | Path, entries: list[ReportEntry], settings: Mastering
                  row["Clipping in source"], row["Result"])
         colors = ["ink", "ink", "muted", "muted", "ink", "muted", "muted", "muted",
                   "bad" if row["Clipping in source"] == "Yes" else "muted", "ink"]
-        adjusted = entry.result.adjustment.volume_db if entry.result else 0.0
-        if after and abs(float(after) - settings.target_lufs - adjusted) > 1.0:
+        intended = entry.result.intended_offset_db if entry.result else 0.0
+        if after and abs(float(after) - settings.target_lufs - intended) > 1.0:
             colors[4] = "warn"
         if pdf.get_y() > pdf.h - 30:
             pdf.add_page()

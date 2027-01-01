@@ -71,7 +71,7 @@ class Cancelled(Exception):
 # ---------------------------------------------------------------------------
 
 PRESET_FIELDS = (
-    "target_lufs", "ceiling_dbtp", "eq_match", "eq_strength",
+    "target_lufs", "auto_target", "keep_differences", "ceiling_dbtp", "eq_match", "eq_strength",
     "even_spacing", "gap_s", "output_subtype",
 )
 
@@ -79,6 +79,8 @@ PRESET_FIELDS = (
 @dataclass
 class MasteringSettings:
     target_lufs: float = DEFAULT_TARGET_LUFS
+    auto_target: bool = False            # target_lufs follows the album (see audio.loudness)
+    keep_differences: bool = False       # the loudest song gets the target, the others stay below it
     ceiling_dbtp: float = DEFAULT_CEILING_DBTP
     eq_match: bool = False
     eq_reference: str | None = None      # path of the reference: a track of the batch or any other song
@@ -108,7 +110,9 @@ class MasteringSettings:
         number("ceiling_dbtp", *CEILING_RANGE)
         number("eq_strength", 0.0, 1.0)
         number("gap_s", *GAP_RANGE)
-        for key in ("eq_match", "even_spacing"):
+        if "target_lufs" in data:            # presets from before the automatic target only have a number
+            self.auto_target = False
+        for key in ("auto_target", "keep_differences", "eq_match", "even_spacing"):
             if isinstance(data.get(key), bool):
                 setattr(self, key, data[key])
         if "output_subtype" in data:

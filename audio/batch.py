@@ -138,6 +138,7 @@ class TrackJob:
     analysis: TrackAnalysis | None = None
     fixes: tuple[str, ...] = ()          # accepted suggestions (kinds from the fixes module)
     adjustment: TrackAdjustment = TrackAdjustment()
+    level_offset_db: float | None = None     # below the album's loudest song; None evens the levels out
     output_path: str | None = None
 
 
@@ -169,6 +170,7 @@ class TrackResult:
     is_eq_reference: bool = False
     fixes: tuple[str, ...] = ()          # what each accepted fix did, in plain language
     adjustment: TrackAdjustment = TrackAdjustment()
+    level_offset_db: float | None = None     # below the album's loudest song; None evens the levels out
     silence: SilenceReport | None = None
     dithered: bool = False
     overview_after: WaveformOverview | None = None
@@ -180,6 +182,11 @@ class TrackResult:
     @property
     def ok(self) -> bool:
         return not self.error
+
+    @property
+    def intended_offset_db(self) -> float:
+        """How far from the album's target this track is meant to be."""
+        return (self.level_offset_db or 0.0) + self.adjustment.volume_db
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +312,8 @@ def _master(job: TrackJob, settings: MasteringSettings, reference: SpectrumProfi
         eq_bands = eq_match_bands(spectrum_before, reference, settings.eq_strength)
 
     outcome = master_audio(audio, sr, settings, eq_bands + job.adjustment.bands,
-                           lambda f, t: step(0.22 + 0.55 * f, t), cancel, job.adjustment.volume_db)
+                           lambda f, t: step(0.22 + 0.55 * f, t), cancel,
+                           (job.level_offset_db or 0.0) + job.adjustment.volume_db)
     return _Mastered(fmt, analysis, outcome, eq_bands, fix_lines, is_reference)
 
 
@@ -382,6 +390,7 @@ def _process_track(
         is_eq_reference=done.is_reference,
         fixes=done.fix_lines,
         adjustment=job.adjustment,
+        level_offset_db=job.level_offset_db,
         silence=outcome.silence,
         dithered=dither,
         overview_after=overview,

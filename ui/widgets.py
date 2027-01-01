@@ -51,7 +51,6 @@ from audio.processing import (
     ADJUST_VOLUME_RANGE,
     TrackAdjustment,
     CEILING_RANGE,
-    DEFAULT_TARGET_LUFS,
     GAP_RANGE,
     OUTPUT_SUBTYPE_CHOICES,
     TARGET_LUFS_RANGE,
@@ -93,7 +92,7 @@ def loudness_phrase(value: float | None, target: float) -> str:
     """Plain-language position of a loudness reading relative to the target."""
     if value is None or not math.isfinite(value):
         return "Waiting for a measurement"
-    standard = "the streaming standard" if abs(target - DEFAULT_TARGET_LUFS) < 0.05 else "your target"
+    standard = "the target"
     off = value - target
     if abs(off) <= 0.5:
         return f"Volume matched to {standard}"
@@ -794,7 +793,7 @@ class ResultsTable(QTableWidget):
     def _cells(self, track: Track) -> list[tuple[str, str | None, str]]:
         """(text, colour name, tooltip) for each column."""
         a, r = track.analysis, track.result
-        target = self.session.settings.target_lufs
+        target = self.session.track_target(track)
         fmt = track.fmt
         fmt_text = fmt.summary if fmt else "—"
         if r is not None and r.ok and r.output_subtype and fmt and r.output_subtype != fmt.subtype:
@@ -958,7 +957,6 @@ class MasterPanel(Card):
         self.preview.setVisible(not busy)
         self.busy_box.setVisible(busy)
         target = s.settings.target_lufs
-        standard = "the streaming volume standard" if abs(target - DEFAULT_TARGET_LUFS) < 0.05 else "your loudness target"
         if not s.tracks:
             self.explain.setText("Add your songs to get started.")
         elif s.analyzing:
@@ -967,8 +965,11 @@ class MasterPanel(Card):
             pending = s.pending_suggestions()
             noun = "suggestion" if pending == 1 else "suggestions"
             self.explain.setText(
-                f"Matches every song to {standard} ({target:g} LUFS) and keeps peaks safe "
-                f"({s.settings.ceiling_dbtp:g} dBTP)."
+                ("Brings your loudest song" if s.settings.keep_differences else "Brings every song")
+                + f" to {target:g} LUFS"
+                + (", as loud as your album gets without losing punch." if s.settings.auto_target else ".")
+                + (" The level differences between songs are kept." if s.settings.keep_differences else "")
+                + f" Peaks stay under {s.settings.ceiling_dbtp:g} dBTP."
                 + (f" {pending} {noun} to review." if pending else ""))
         self.explain.setVisible(not busy)
         show_outcome = bool(s.last_summary) and not busy and s.last_run_dry is not None and bool(s.tracks)
@@ -1172,6 +1173,15 @@ class SuggestionsCard(Card):
         reference_row.addWidget(self.reference, 1)
         reference_row.addWidget(InfoDot("eq_reference"))
         self.body.addLayout(reference_row)
+        self.loudness_row = QWidget()
+        loudness_row = QHBoxLayout(self.loudness_row)
+        loudness_row.setContentsMargins(0, 0, 0, 0)
+        self.reference_loudness = label("", "muted", wrap=True)
+        self.aim = button("", "link", tip_key="reference_loudness")
+        self.aim.clicked.connect(self._on_aim)
+        loudness_row.addWidget(self.reference_loudness, 1)
+        loudness_row.addWidget(self.aim)
+        self.body.addWidget(self.loudness_row)
         self._in_advanced = in_advanced     # adds a setting, and leaves room for the adjustments below
         self.strength = QSlider(Qt.Orientation.Horizontal)
         self.strength.setRange(0, 100)
@@ -1214,6 +1224,28 @@ class SuggestionsCard(Card):
         for box in self.boxes:
             box.set_open(box.suggestion.kind == opened)
 
+    def _aimed(self) -> bool:
+        s = self.session.settings
+        return not s.auto_target and abs(s.target_lufs - (self.session.reference_target() or 0.0)) < 0.05
+
+    def _on_aim(self) -> None:
+        if self._aimed():
+            self.session.update_settings(auto_target=True)
+        else:
+            self.session.update_settings(target_lufs=self.session.reference_target())
+
+    def _sync_reference_loudness(self) -> None:
+        """Offer the loudness of the reference as the target, saying so when it costs some punch."""
+        level, target, clean = self.session.reference_lufs(), self.session.reference_target(), self.session.clean_target()
+        self.loudness_row.setVisible(level is not None and clean is not None)
+        if self.loudness_row.isHidden():
+            return
+        text = f"It plays at {level:.1f} LUFS."
+        if target > clean + 0.5:
+            text += f" Your songs reach {clean:g} without losing punch."
+        self.reference_loudness.setText(text)
+        self.aim.setText("Back to automatic" if self._aimed() else f"Aim for {target:g}")
+
     def _leaves_room(self) -> bool:
         """In Advanced mode, the adjustments appear below once the track is mastered."""
         return self._in_advanced and self.session.can_adjust(self.session.selected())
@@ -1225,6 +1257,7 @@ class SuggestionsCard(Card):
     def refresh(self, *_args) -> None:
         s = self.session
         self.setEnabled(not s.busy)
+        self._sync_reference_loudness()
         self.strength_row.setVisible(self._in_advanced and s.settings.eq_match)
         self.strength.blockSignals(True)
         self.strength.setValue(int(round(s.settings.eq_strength * 100)))
@@ -1442,7 +1475,7 @@ class SummaryCard(Card):
                 self.content.addWidget(Notice("This is a preview: no file was saved yet.", "info"))
             return
         a = track.analysis
-        target = self.session.settings.target_lufs
+        target = self.session.track_target(track)
         lufs = a.measurements.lufs
         if math.isfinite(lufs):
             gap = target - lufs
@@ -1493,7 +1526,7 @@ class LoudnessCard(Card):
 
     def refresh(self) -> None:
         track = self.session.selected()
-        target = self.session.settings.target_lufs
+        target = self.session.track_target(track) if track else self.session.settings.target_lufs
         before = track.analysis.measurements.lufs if track and track.analysis else None
         after = track.result.after.lufs if track and track.result and track.result.ok else None
         shown = after if after is not None else before
@@ -1593,14 +1626,20 @@ class SettingsCard(Card):
         levels = QGridLayout()
         levels.setHorizontalSpacing(theme.SPACE["sm"])
         levels.setVerticalSpacing(theme.SPACE["xs"])
-        for column, (text, tip_key, field) in enumerate((("Loudness target", "target_lufs", self.target),
-                                                         ("Peak ceiling", "ceiling", self.ceiling))):
-            caption = label(text, "muted")
-            caption.setToolTip(tip(tip_key))
+        self.auto = QCheckBox("Auto loudness")
+        self.auto.setToolTip(tip("auto_target"))
+        self.auto.toggled.connect(lambda on: self._set(auto_target=on))
+        ceiling_caption = label("Peak ceiling", "muted")
+        ceiling_caption.setToolTip(tip("ceiling"))
+        for column, (caption, field) in enumerate(((self.auto, self.target), (ceiling_caption, self.ceiling))):
             levels.addWidget(caption, 0, column)
             levels.addWidget(field, 1, column)
             levels.setColumnStretch(column, 1)
         self.body.addLayout(levels)
+        self.keep_differences = QCheckBox("Keep level differences between songs")
+        self.keep_differences.setToolTip(tip("keep_differences"))
+        self.keep_differences.toggled.connect(lambda on: self._set(keep_differences=on))
+        self.body.addWidget(self.keep_differences)
 
         self.spacing = QCheckBox("Even out gaps")
         self.spacing.setToolTip(tip("even_spacing"))
@@ -1702,7 +1741,10 @@ class SettingsCard(Card):
     def refresh(self) -> None:
         s = self.session.settings
         self._syncing = True
+        self.auto.setChecked(s.auto_target)
         self.target.setValue(s.target_lufs)
+        self.target.setEnabled(not s.auto_target)
+        self.keep_differences.setChecked(s.keep_differences)
         self.ceiling.setValue(s.ceiling_dbtp)
         self.spacing.setChecked(s.even_spacing)
         self.report.setChecked(self.session.app_settings.save_report)

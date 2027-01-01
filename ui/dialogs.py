@@ -8,6 +8,7 @@ from html import escape
 import soundfile as sf
 from PySide6.QtCore import QSize, Qt, qVersion
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QDoubleSpinBox,
     QHBoxLayout,
@@ -21,7 +22,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from audio.processing import TARGET_LUFS_RANGE
+from audio.processing import DEFAULT_TARGET_LUFS, TARGET_LUFS_RANGE
 
 from . import theme
 from .presets import BUILT_IN, PresetStore
@@ -266,7 +267,7 @@ def ask_preset_name(parent: QWidget, store: PresetStore) -> str | None:
 
 
 class DefaultTargetDialog(QDialog):
-    def __init__(self, value: float, parent: QWidget | None = None) -> None:
+    def __init__(self, value: float | None, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Default Loudness Target")
         self.setFixedWidth(460)
@@ -275,18 +276,19 @@ class DefaultTargetDialog(QDialog):
         self.spin.setDecimals(1)
         self.spin.setSingleStep(0.5)
         self.spin.setSuffix(" LUFS")
-        self.spin.setValue(value)
+        self.spin.setValue(DEFAULT_TARGET_LUFS if value is None else value)
+        self.auto = QCheckBox("Choose it for each album (recommended)")
+        self.auto.setToolTip(tip("auto_target"))
+        self.auto.toggled.connect(self.spin.setDisabled)
+        self.auto.setChecked(value is None)
         self.spin.setToolTip(tip("target_lufs"))
         cancel = button("Cancel", "ghost")
         cancel.clicked.connect(self.reject)
         ok = button("Save")
         ok.setDefault(True)
         ok.clicked.connect(self.accept)
-        standard = button("Use streaming standard (-14)", "link")
-        standard.clicked.connect(lambda: self.spin.setValue(-14.0))
         row = QHBoxLayout()
         row.addWidget(self.spin)
-        row.addWidget(standard)
         row.addStretch(1)
         layout = QVBoxLayout(self)
         m = theme.SPACE["lg"]
@@ -294,8 +296,9 @@ class DefaultTargetDialog(QDialog):
         layout.setSpacing(theme.SPACE["md"])
         layout.addWidget(label("Default loudness target", "title"))
         layout.addWidget(label("Used for every new album. " + TIPS["target_lufs"][1], "muted", wrap=True))
+        layout.addWidget(self.auto)
         layout.addLayout(row)
         layout.addLayout(_dialog_buttons(cancel, ok))
 
-    def value(self) -> float:
-        return float(self.spin.value())
+    def value(self) -> float | None:
+        return None if self.auto.isChecked() else float(self.spin.value())

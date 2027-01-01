@@ -39,7 +39,7 @@ processed, but nothing is saved.
 
 | | |
 |---|---|
-| **Same loudness** | Every track is brought to -14 LUFS, the level Spotify and YouTube play music at (adjustable). |
+| **Same loudness** | Every track is brought to the same loudness: the loudest level your songs reach without losing their punch, between -14 and -9 LUFS. You can set it yourself, aim for the loudness of a reference track, or keep the natural differences between your songs (a calm intro stays calm). |
 | **Safe peaks** | A true-peak limiter stops every peak 1 dB below the digital maximum (-1 dBTP), so nothing distorts, even after MP3/AAC conversion. |
 | **Even gaps** | Silence at the start and end of each song is evened out, so the album flows with the same pause between tracks. Songs that run straight into the next one are left as they are. |
 | **Original formats** | Each file keeps its own bit depth and sample rate (16/24/32-bit, 44.1 to 192 kHz), even when the album mixes them. |
@@ -74,10 +74,12 @@ Switch to **Advanced** at the top of the window for the details:
 float, any sample rate, mono, stereo or surround. Other formats (MP3, FLAC…)
 need to be exported to WAV first.
 
-**Why -14 LUFS?** It's the loudness Spotify, YouTube and most streaming
-services normalize music to (Apple Music uses -16). Mastering to that level
-means your album plays as you intended there. You can pick another target in
-Advanced mode.
+**Why not -14 LUFS, like streaming services?** That's the level they play music
+back at, not a goal for mastering: louder songs are simply turned down there.
+On Bandcamp, in downloads and on CDs, nothing evens the volume out, so an album
+at -14 sounds quiet next to others. Evenfold looks for the loudest level your
+songs reach with gentle limiting instead. To choose the level yourself, uncheck
+*Auto loudness* in Advanced mode, or load the -14 LUFS preset.
 
 **The original and mastered versions sound the same.** With *Compare at equal
 volume* turned on, both play at the same loudness. When mastering mainly changed

@@ -108,7 +108,7 @@ class VisualPanels(QObject):
             if t.analysis is None:
                 continue
             after = t.result.after.lufs if t.result and t.result.ok else None
-            target = self.session.settings.target_lufs + (t.result.adjustment.volume_db if t.result else 0.0)
+            target = self.session.track_target(t) + (t.result.adjustment.volume_db if t.result else 0.0)
             rows.append((t.uid, t.track_number, t.title, t.analysis.measurements.lufs, after, target))
         self.comparison.set_tracks(rows, self.session.settings.target_lufs, self.session.selected_uid)
 

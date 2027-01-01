@@ -207,7 +207,7 @@ class MainWindow(QMainWindow):
 
         settings_menu = bar.addMenu("&Settings")
         settings_menu.setToolTipsVisible(True)
-        self.act_default_target = self._action(settings_menu, "Target LUFS Default…", self.edit_default_target, None,
+        self.act_default_target = self._action(settings_menu, "Default Loudness Target…", self.edit_default_target, None,
                                                "ph.gauge", "target_lufs")
         depth_menu = settings_menu.addMenu("Output Bit Depth Override")
         depth_menu.setToolTipsVisible(True)
@@ -508,7 +508,7 @@ class MainWindow(QMainWindow):
         if dialog.exec():
             value = dialog.value()
             self.app_settings.default_target_lufs = value
-            self.session.update_settings(target_lufs=value)
+            self.session.update_settings(**({"auto_target": True} if value is None else {"target_lufs": value}))
 
     def set_output_override(self, subtype: str | None) -> None:
         self.app_settings.output_subtype_override = subtype

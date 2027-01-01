@@ -83,14 +83,20 @@ class AppSettings:
 
     # --- Mastering defaults ---------------------------------------------------------
     @property
-    def default_target_lufs(self) -> float:
+    def default_target_lufs(self) -> float | None:
+        """None lets the app choose the loudness for each album."""
+        if not self._q.contains("mastering/defaultTargetLufs"):
+            return None
         value = float(self._get("mastering/defaultTargetLufs", DEFAULT_TARGET_LUFS, float))
         lo, hi = TARGET_LUFS_RANGE
         return min(hi, max(lo, value))
 
     @default_target_lufs.setter
-    def default_target_lufs(self, value: float) -> None:
-        self._q.setValue("mastering/defaultTargetLufs", float(value))
+    def default_target_lufs(self, value: float | None) -> None:
+        if value is None:
+            self._q.remove("mastering/defaultTargetLufs")
+        else:
+            self._q.setValue("mastering/defaultTargetLufs", float(value))
 
     @property
     def output_subtype_override(self) -> str | None:

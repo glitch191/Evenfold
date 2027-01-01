@@ -235,7 +235,7 @@ def test_built_in_presets_are_complete_and_explained(env):
     _app, window, _root = env
     assert set(PRESET_TIPS) == set(BUILT_IN)
     assert all("even_spacing" in values for values in BUILT_IN.values())
-    assert any(values["target_lufs"] == LOUDER_PRESET_LUFS for values in BUILT_IN.values())
+    assert any(values.get("target_lufs") == LOUDER_PRESET_LUFS for values in BUILT_IN.values())
     session = window.session
     before = session.settings.copy()
     try:
@@ -509,3 +509,49 @@ def test_adjusting_a_mastered_track(env):
     finally:
         s.set_save_report(True)
         first.adjustment = TrackAdjustment()
+
+
+def test_target_follows_the_album_unless_set_by_hand(env):
+    from audio.loudness import automatic_target
+    from ui.presets import BUILT_IN
+
+    _app, window, _root = env
+    s, card = window.session, window.advanced.settings_card
+    before = s.settings.copy()
+    try:
+        s.update_settings(auto_target=True, keep_differences=False)
+        found = automatic_target([t.analysis for t in s.tracks], s.settings.ceiling_dbtp)
+        assert s.settings.target_lufs == found == card.target.value() and not card.target.isEnabled()
+        s.update_settings(target_lufs=-12.5)
+        assert not s.settings.auto_target and card.target.isEnabled() and not card.auto.isChecked()
+        s.apply_preset(BUILT_IN["Automatic Loudness (recommended)"])
+        assert s.settings.target_lufs == found
+        s.apply_preset({"target_lufs": -16.0})          # a preset saved by an earlier version
+        assert not s.settings.auto_target and s.settings.target_lufs == -16.0
+
+        s.update_settings(keep_differences=True)
+        targets = [s.track_target(t) for t in s.tracks if t.result is None or t.result.level_offset_db is not None]
+        offsets = [s.level_offset(t) for t in s.tracks]
+        assert max(offsets) == 0.0 > min(offsets) and all(t <= -16.0 for t in targets)
+
+        reference = min(s.tracks, key=lambda t: abs(t.analysis.measurements.lufs + 14.0))
+        s.update_settings(eq_match=True, eq_reference=reference.path)
+        suggestions = window.simple.suggestions if hasattr(window.simple, "suggestions") else window.advanced.suggestions
+        suggestions._on_aim()
+        assert s.settings.target_lufs == s.reference_target() and not s.settings.auto_target
+        suggestions._on_aim()
+        assert s.settings.auto_target
+    finally:
+        s.apply_preset(before.preset_dict())
+        s.results_stale = False
+
+
+def test_default_target_is_automatic_until_one_is_chosen(tmp_path):
+    from ui.settings import AppSettings
+
+    settings = AppSettings(QSettings(str(tmp_path / "s.ini"), QSettings.Format.IniFormat))
+    assert settings.default_target_lufs is None
+    settings.default_target_lufs = -12.0
+    assert settings.default_target_lufs == -12.0
+    settings.default_target_lufs = None
+    assert settings.default_target_lufs is None

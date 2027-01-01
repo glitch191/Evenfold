@@ -14,8 +14,8 @@ TIPS: dict[str, tuple[str, str]] = {
     # --- Main actions ---------------------------------------------------------
     "master": (
         "Master My Album",
-        "Runs the whole mastering chain on every track: matches their volume to the streaming "
-        "standard, keeps peaks safe from distortion, evens out the silence between songs and saves "
+        "Runs the whole mastering chain on every track: brings them to the same "
+        "loudness, keeps peaks safe from distortion, evens out the silence between songs and saves "
         "new files in a “mastered” folder. Your original files are never modified.",
     ),
     "preview": (
@@ -51,10 +51,27 @@ TIPS: dict[str, tuple[str, str]] = {
     "target_lufs": (
         "Loudness target (LUFS)",
         "LUFS measures how loud a track feels on average, the way ears perceive it, not its "
-        "highest peak. Spotify, YouTube and most streaming services play music back at about "
-        "-14 LUFS (Apple Music uses a slightly quieter -16), so mastering to -14 means your album "
-        "plays as intended there. Lower numbers (-16, -18) are quieter and keep more dynamics; "
-        "higher numbers (-10, -9) are louder but more squashed.",
+        "highest peak. Streaming services play everything back at about the same level (around "
+        "-14 LUFS), but that is a playback level, not a goal for mastering: louder songs are "
+        "simply turned down there, while on Bandcamp, downloads and CDs a quiet album stays quiet. "
+        "Lower numbers (-16, -14) keep more dynamics; higher numbers (-10, -9) are louder but more squashed.",
+    ),
+    "auto_target": (
+        "Auto loudness",
+        "Finds the loudest level that every song of your album reaches with only gentle limiting, "
+        "between -14 and -9 LUFS, so your music holds up next to other releases and keeps its "
+        "punch. The song with the highest peaks sets the limit. Uncheck it to choose the target yourself.",
+    ),
+    "keep_differences": (
+        "Keep level differences between songs",
+        "Every song gets the same change of volume, so a calm intro stays quieter than the songs "
+        "around it, as in your mixes. The loudest song gets the loudness target. Leave it off when "
+        "your mixes were made at different volumes and should all feel equally loud.",
+    ),
+    "reference_loudness": (
+        "Loudness of the reference",
+        "Uses the loudness of your reference as the target for the album, up to -9 LUFS: beyond "
+        "that, the limiter would squash your songs. Click again to go back to the automatic loudness.",
     ),
     "ceiling": (
         "Peak ceiling (dBTP)",
@@ -280,12 +297,15 @@ TIPS: dict[str, tuple[str, str]] = {
 
 # Built-in preset name (ui.presets.BUILT_IN) -> when to use it
 PRESET_TIPS: dict[str, str] = {
-    "Streaming Standard (-14 LUFS)":
-        "For Spotify, YouTube, Tidal and Amazon Music, which play every song at -14 LUFS. Louder "
-        "masters are simply turned down there, so this keeps the most punch at the same volume.",
+    "Automatic Loudness (recommended)":
+        "As loud as your songs get with only gentle limiting, between -14 and -9 LUFS. A good "
+        "choice for releasing the same files everywhere.",
+    "Streaming Playback Level (-14 LUFS)":
+        "The level at which Spotify, YouTube and others play music back. It keeps a lot of punch, "
+        "but sounds quiet next to other music on Bandcamp, in downloads and on CDs.",
     "Rock, Pop & Electronic (-11 LUFS)":
         "For dense, energetic music played outside streaming services (downloads, CDs, your own "
-        "player). Clearly louder than the streaming standard while the limiter stays gentle.",
+        "player). Clearly louder than streaming playback while the limiter stays gentle.",
     "Bandcamp & SoundCloud (-10 LUFS)":
         "For sites that don't even out volume between songs, so your music holds up next to loud "
         "releases. About as loud as this app goes cleanly: very dynamic songs may stop a little short.",
@@ -293,8 +313,8 @@ PRESET_TIPS: dict[str, str] = {
         "Apple Music plays songs at -16 LUFS. Also a good fit for acoustic, jazz or classical "
         "albums, where quiet and loud passages should stay far apart.",
     "Continuous Mix (-14 LUFS, no gaps)":
-        "For DJ mixes, live sets and albums where songs flow into each other: volume is matched to "
-        "the streaming standard, and the silence between tracks is left exactly as it is.",
+        "For DJ mixes, live sets and albums where songs flow into each other: every part is "
+        "brought to -14 LUFS, and the silence between tracks is left exactly as it is.",
 }
 
 
@@ -336,13 +356,14 @@ RESULT_COLUMN_TIPS = {
 BASICS: list[tuple[str, list[str]]] = [
     ("What mastering does", [
         "Mastering is the last step before release. It makes the songs of an album sound like they "
-        "belong together, at a volume that suits streaming services, with no distortion.",
+        "belong together, at a volume that holds up next to other music, with no distortion.",
         "This app does the technical part automatically: matching loudness, keeping peaks safe, "
         "optionally balancing tone, and evening out the silence between songs.",
     ]),
     ("Loudness and LUFS", [TIPS["target_lufs"][1],
         "Tracks mastered to the same LUFS feel equally loud, which is why an album sounds "
-        "consistent after mastering even when the songs started out very different."]),
+        "consistent after mastering even when the songs started out very different.",
+        TIPS["auto_target"][1], TIPS["keep_differences"][1]]),
     ("True peak and the limiter", [TIPS["ceiling"][1], TIPS["limiter"][1]]),
     ("Clipping", [TIPS["clipping"][1]]),
     ("Tone matching", [TIPS["eq_match"][1], TIPS["eq_reference"][1]]),
@@ -373,7 +394,7 @@ ONBOARDING: list[tuple[str, str, str, str]] = [
      "rates works: each file keeps its own format.",
      "ph.upload-simple"),
     ("Step 2", "Click Master My Album",
-     "That's it. Volume is matched to the streaming standard (-14 LUFS), peaks are kept safe "
+     "That's it. Your songs are brought to the same volume, peaks are kept safe "
      "(-1 dBTP) and gaps are evened out. New files are saved in a “mastered” folder, "
      "and your originals are never modified.",
      "ph.check-circle"),
