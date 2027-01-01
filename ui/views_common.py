@@ -95,8 +95,9 @@ class VisualPanels(QObject):
             offset,
             self.session.settings.ceiling_dbtp if result else None,
         )
-        ref_track = self.session.reference_track() if self.session.settings.eq_match else None
-        reference = ref_track.analysis.spectrum if ref_track and ref_track.analysis and ref_track is not track else None
+        reference = self.session.reference_spectrum()
+        if track is not None and self.session.reference_track() is track:
+            reference = None            # it would only repeat the track's own curve
         self.reference_chip.setVisible(reference is not None)
         self.spectrum.set_profiles(before.spectrum if before else None,
                                    result.spectrum_after if result else None, reference)
@@ -107,7 +108,8 @@ class VisualPanels(QObject):
             if t.analysis is None:
                 continue
             after = t.result.after.lufs if t.result and t.result.ok else None
-            rows.append((t.uid, t.track_number, t.title, t.analysis.measurements.lufs, after))
+            target = self.session.settings.target_lufs + (t.result.adjustment.volume_db if t.result else 0.0)
+            rows.append((t.uid, t.track_number, t.title, t.analysis.measurements.lufs, after, target))
         self.comparison.set_tracks(rows, self.session.settings.target_lufs, self.session.selected_uid)
 
     def on_frame(self, dt: float) -> None:

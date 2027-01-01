@@ -574,6 +574,23 @@ def analyze_audio(audio: np.ndarray, fmt: SourceFormat, progress: ProgressFn | N
     return TrackAnalysis(fmt, measurements, clipping, overview, spectrum, momentary, mix)
 
 
+def reference_profile(path: str | Path) -> SpectrumProfile:
+    """Spectrum of a finished song used only for comparison. It is never written, so FLAC,
+    MP3 and the other formats libsndfile can read are fine too."""
+    try:
+        with sf.SoundFile(str(path)) as f:
+            audio = f.read(dtype="float32", always_2d=True)
+            samplerate = f.samplerate
+    except (RuntimeError, OSError) as exc:
+        raise UnsupportedFileError("This file couldn't be opened. Try a WAV, FLAC or MP3 file.") from exc
+    if audio.shape[0] == 0:
+        raise UnsupportedFileError("This file doesn't contain any audio.")
+    profile = spectrum_profile(audio, samplerate)
+    if np.any(profile.band_db <= FLOOR_DB):
+        raise UnsupportedFileError("This file is silent or lacks part of the sound, so it can't serve as a reference.")
+    return profile
+
+
 def analyze_file(path: str | Path, progress: ProgressFn | None = None) -> TrackAnalysis:
     audio, fmt = load_audio(path)
     return analyze_audio(audio, fmt, progress)

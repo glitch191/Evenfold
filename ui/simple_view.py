@@ -7,7 +7,7 @@ The tone analyzer and the album overview can be turned on from the View menu.
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QScrollArea, QSplitter, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QSplitter, QStackedWidget, QVBoxLayout, QWidget
 
 from . import theme
 from .playback import PlaybackEngine
@@ -15,19 +15,21 @@ from .session import Session
 from .settings import AppSettings
 from .views_common import VisualPanels
 from .widgets import (
+    AdjustCard,
     DropZone,
     LoudnessCard,
     MasterPanel,
+    SideColumns,
     SuggestionsCard,
     SummaryCard,
     TrackHeader,
     TrackList,
     button,
     label,
-    wheel_scrolls_past_controls,
 )
 
 MODE = "simple"
+CENTER_MIN_WIDTH = 480            # kept for the plots before the controls take a second column
 
 
 class SimpleView(QWidget):
@@ -107,31 +109,26 @@ class SimpleView(QWidget):
         self.center.addWidget(detail)
         root.addWidget(self.center, 1)
 
-        # Action column
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(theme.SIDE_PANEL_WIDTH + space["lg"])
-        column = QWidget()
-        column.setObjectName("ScrollBody")
-        c = QVBoxLayout(column)
-        c.setContentsMargins(0, space["lg"], space["lg"], space["lg"])
-        c.setSpacing(space["md"])
+        # Actions, suggestions and results
         self.master = MasterPanel(session)
         self.master.openOutputRequested.connect(self.openOutputRequested)
-        c.addWidget(self.master)
         self.suggestions = SuggestionsCard(session, engine)
-        c.addWidget(self.suggestions)
-        c.addWidget(SummaryCard(session))
-        c.addStretch(1)
-        scroll.setWidget(column)
-        wheel_scrolls_past_controls(scroll)
-        root.addWidget(scroll)
+        self.adjust = AdjustCard(session, engine)
+        self.side = SideColumns(self.master, [self.suggestions], [SummaryCard(session), self.adjust])
+        side_panel = QWidget()
+        c = QVBoxLayout(side_panel)
+        c.setContentsMargins(0, space["lg"], space["sm"], space["lg"])
+        c.addWidget(self.side)
+        root.addWidget(side_panel)
 
         session.tracksChanged.connect(self._on_tracks)
         self._on_tracks()
         self.restore_layout()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        two = self.width() >= theme.SIDEBAR_WIDTH + CENTER_MIN_WIDTH + theme.TWO_COLUMNS_WIDTH
+        self.side.setFixedWidth(theme.TWO_COLUMNS_WIDTH if two else theme.SIDE_PANEL_WIDTH)
 
     def _on_tracks(self) -> None:
         n = len(self.session.tracks)

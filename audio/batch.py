@@ -12,7 +12,7 @@ import os
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -28,10 +28,10 @@ from .analysis import (
     TrackAnalysis,
     WaveformOverview,
     analyze_audio,
-    analyze_file,
     load_audio,
     measure,
     momentary_loudness,
+    reference_profile,
     read_source_format,
     spectrum_profile,
     waveform_overview,
@@ -43,7 +43,9 @@ from .processing import (
     EqBand,
     LimiterStats,
     MasteringSettings,
+    MasteringOutcome,
     SilenceReport,
+    TrackAdjustment,
     dither_seed,
     eq_match_bands,
     master_audio,
@@ -135,7 +137,17 @@ class TrackJob:
     track_total: int | None = None
     analysis: TrackAnalysis | None = None
     fixes: tuple[str, ...] = ()          # accepted suggestions (kinds from the fixes module)
+    adjustment: TrackAdjustment = TrackAdjustment()
     output_path: str | None = None
+
+
+@dataclass(frozen=True)
+class Recipe:
+    """Everything that produced one mastered file, to make it again with an adjustment."""
+
+    job: TrackJob
+    settings: MasteringSettings
+    reference: SpectrumProfile | None = None
 
 
 @dataclass
@@ -156,6 +168,7 @@ class TrackResult:
     eq_reference: str | None = None
     is_eq_reference: bool = False
     fixes: tuple[str, ...] = ()          # what each accepted fix did, in plain language
+    adjustment: TrackAdjustment = TrackAdjustment()
     silence: SilenceReport | None = None
     dithered: bool = False
     overview_after: WaveformOverview | None = None
@@ -204,8 +217,8 @@ def reference_spectrum(jobs: list[TrackJob], settings: MasteringSettings) -> Spe
         return None
     for job in jobs:
         if _key(job.path) == _key(settings.eq_reference):
-            return job.analysis.spectrum if job.analysis else analyze_file(job.path).spectrum
-    return analyze_file(settings.eq_reference).spectrum
+            return job.analysis.spectrum if job.analysis else reference_profile(job.path)
+    return reference_profile(settings.eq_reference)
 
 
 # ---------------------------------------------------------------------------
@@ -260,6 +273,59 @@ def process_track(
         MEMORY_BUDGET.release(budget)
 
 
+@dataclass
+class _Mastered:
+    fmt: SourceFormat
+    analysis: TrackAnalysis
+    outcome: MasteringOutcome
+    eq_bands: tuple[EqBand, ...]
+    fix_lines: tuple[str, ...]
+    is_reference: bool
+
+
+def _master(job: TrackJob, settings: MasteringSettings, reference: SpectrumProfile | None,
+            step: Callable[[float, str], None], cancel: Callable[[], bool] | None) -> _Mastered:
+    """Everything up to the finished audio, before it is measured and saved."""
+    step(0.0, "Reading file")
+    audio, fmt = load_audio(job.path)
+    sr = fmt.samplerate
+    analysis = job.analysis
+    if not _analysis_matches(analysis, fmt):
+        analysis = analyze_audio(audio, fmt, lambda f, t: step(0.02 + 0.2 * f, t))
+
+    is_reference = bool(settings.eq_match and settings.eq_reference and _key(settings.eq_reference) == _key(job.path))
+    fix_lines: tuple[str, ...] = ()
+    spectrum_before = analysis.spectrum
+    if job.fixes:
+        step(0.2, "Applying your fixes")
+        audio, fix_lines = apply_fixes(audio, sr, job.fixes)
+        spectrum_before = spectrum_profile(audio, sr)
+    eq_bands: tuple[EqBand, ...] = ()
+    if reference is not None and not is_reference:
+        eq_bands = eq_match_bands(spectrum_before, reference, settings.eq_strength)
+
+    outcome = master_audio(audio, sr, settings, eq_bands + job.adjustment.bands,
+                           lambda f, t: step(0.22 + 0.55 * f, t), cancel, job.adjustment.volume_db)
+    return _Mastered(fmt, analysis, outcome, eq_bands, fix_lines, is_reference)
+
+
+def render_adjusted(recipe: Recipe, adjustment: TrackAdjustment,
+                    cancel: Callable[[], bool]) -> tuple[np.ndarray, SilenceReport | None]:
+    """The audio that applying `adjustment` would save, kept in memory so it can be heard first."""
+    def step(_fraction: float, _text: str) -> None:
+        if cancel():
+            raise Cancelled()
+
+    job = replace(recipe.job, adjustment=adjustment)
+    budget = MemoryBudget.estimate(job.analysis.fmt if job.analysis else read_source_format(job.path))
+    MEMORY_BUDGET.acquire(budget, cancel)
+    try:
+        outcome = _master(job, recipe.settings, recipe.reference, step, cancel).outcome
+        return outcome.audio, outcome.silence
+    finally:
+        MEMORY_BUDGET.release(budget)
+
+
 def _process_track(
     job: TrackJob,
     settings: MasteringSettings,
@@ -274,26 +340,9 @@ def _process_track(
         if progress:
             progress(fraction, text)
 
-    step(0.0, "Reading file")
-    audio, fmt = load_audio(job.path)
+    done = _master(job, settings, reference, step, cancel)
+    fmt, analysis, outcome = done.fmt, done.analysis, done.outcome
     sr = fmt.samplerate
-    analysis = job.analysis
-    if not _analysis_matches(analysis, fmt):
-        analysis = analyze_audio(audio, fmt, lambda f, t: step(0.02 + 0.2 * f, t))
-
-    is_reference = bool(settings.eq_match and settings.eq_reference and _key(settings.eq_reference) == _key(job.path))
-    fix_lines: tuple[str, ...] = ()
-    spectrum_before = analysis.spectrum
-    if job.fixes:
-        step(0.2, "Applying your fixes")
-        audio, fix_lines = apply_fixes(audio, sr, job.fixes, settings.style)
-        spectrum_before = spectrum_profile(audio, sr)
-    eq_bands: tuple[EqBand, ...] = ()
-    if reference is not None and not is_reference:
-        eq_bands = eq_match_bands(spectrum_before, reference, settings.eq_strength)
-
-    outcome = master_audio(audio, sr, settings, eq_bands, lambda f, t: step(0.22 + 0.55 * f, t), cancel)
-    del audio
 
     out_subtype = resolve_output_subtype(fmt.subtype, settings.output_subtype)
     dither = needs_dither(fmt.subtype, out_subtype)
@@ -328,10 +377,11 @@ def _process_track(
         makeup_db=outcome.makeup_db,
         limiter=outcome.limiter,
         clipping=analysis.clipping,
-        eq_bands=eq_bands,
+        eq_bands=done.eq_bands,
         eq_reference=settings.eq_reference if settings.eq_match else None,
-        is_eq_reference=is_reference,
-        fixes=fix_lines,
+        is_eq_reference=done.is_reference,
+        fixes=done.fix_lines,
+        adjustment=job.adjustment,
         silence=outcome.silence,
         dithered=dither,
         overview_after=overview,
@@ -417,35 +467,32 @@ class BatchRunner(QObject):
     def dry_run(self) -> bool:
         return self._dry_run
 
-    def start(self, jobs: list[TrackJob], settings: MasteringSettings, dry_run: bool,
-              reference: SpectrumProfile | None, workers: int | None = None) -> None:
+    def start(self, recipes: list[Recipe], dry_run: bool, workers: int | None = None) -> None:
         if self.running:
             raise RuntimeError("A batch is already running.")
         self._cancel.clear()
         self._dry_run = dry_run
-        self._fractions = [0.0] * len(jobs)
-        self._remaining = len(jobs)
-        self.results = [None] * len(jobs)
+        self._fractions = [0.0] * len(recipes)
+        self._remaining = len(recipes)
+        self.results = [None] * len(recipes)
         self._pool.setMaxThreadCount(workers or default_workers())
-        settings = settings.copy()
-        for index, job in enumerate(jobs):
-            self._pool.start(self._make_task(index, job, settings, reference, dry_run))
+        for index, recipe in enumerate(recipes):
+            self._pool.start(self._make_task(index, recipe, dry_run))
 
     def cancel(self) -> None:
         self._cancel.set()
 
-    def _make_task(self, index: int, job: TrackJob, settings: MasteringSettings,
-                   reference: SpectrumProfile | None, dry_run: bool) -> Callable[[], None]:
+    def _make_task(self, index: int, recipe: Recipe, dry_run: bool) -> Callable[[], None]:
         relay, cancel = self._relay, self._cancel
 
         def task() -> None:
             try:
-                result = process_track(job, settings, reference, dry_run,
+                result = process_track(recipe.job, recipe.settings, recipe.reference, dry_run,
                                        lambda f, t: relay.progress.emit(index, f, t), cancel.is_set)
             except Cancelled:
                 result = None
             except Exception as exc:
-                result = failed_result(job, exc, dry_run)
+                result = failed_result(recipe.job, exc, dry_run)
             relay.finished.emit(index, result)
         return task
 

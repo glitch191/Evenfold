@@ -71,12 +71,19 @@ def describe_result(result: "TrackResult", target_lufs: float, ceiling_dbtp: flo
     after = result.after
     desc = ResultDescription(gain_headline(result.gain_db, result.input_lufs, result.limiter.max_reduction_db))
 
+    volume = result.adjustment.volume_db
+    direction = f"{abs(volume):g} dB {'louder' if volume > 0 else 'quieter'}"
+    if volume:
+        desc.headline = f"Mastered, then made {direction} by you."
     if math.isfinite(after.lufs):
-        if target_lufs - after.lufs > 0.5:
+        wanted = target_lufs + volume
+        if wanted - after.lufs > 0.5:
             desc.details.append(
-                f"Reached {after.lufs:.1f} LUFS instead of {target_lufs:.1f}: pushing further "
+                f"Reached {after.lufs:.1f} LUFS instead of {wanted:.1f}: pushing further "
                 "would have squashed its dynamics."
             )
+        elif volume:
+            desc.details.append(f"Now plays at {after.lufs:.1f} LUFS, {direction} than the album target, as you set it.")
         else:
             desc.details.append(f"Now plays at {after.lufs:.1f} LUFS, right at the album target.")
 
@@ -100,6 +107,10 @@ def describe_result(result: "TrackResult", target_lufs: float, ceiling_dbtp: flo
         moves = ", ".join(b.description for b in result.eq_bands)
         reference = Path(result.eq_reference or "").stem or "the reference track"
         desc.details.append(f"Tone gently adjusted to sound closer to “{reference}” ({moves}).")
+
+    if result.adjustment.bands:
+        moves = ", ".join(b.description for b in result.adjustment.bands)
+        desc.details.append(f"Your tone adjustment: {moves}.")
 
     silence = result.silence
     if silence is not None:
@@ -138,13 +149,16 @@ def batch_summary(results: list["TrackResult"], target_lufs: float, dry_run: boo
     failed = len(results) - len(ok)
     if not ok:
         return "No tracks could be processed."
-    finite = [r.after.lufs for r in ok if math.isfinite(r.after.lufs)]
+    off_target = [abs(r.after.lufs - target_lufs - r.adjustment.volume_db) for r in ok if math.isfinite(r.after.lufs)]
     verb = "previewed" if dry_run else "mastered"
     noun = "track" if len(ok) == 1 else "tracks"
     text = f"{len(ok)} {noun} {verb}"
-    if finite:
-        spread = max(abs(v - target_lufs) for v in finite)
+    if off_target:
+        spread = max(off_target)
         text += f", all within {max(spread, 0.05):.1f} LU of the target" if spread < 1.0 else ""
+    adjusted = sum(1 for r in ok if r.adjustment.description)
+    if adjusted:
+        text += f", {adjusted} of them adjusted by you" if len(ok) > 1 else ", with your adjustment"
     if failed:
         text += f" · {failed} could not be processed"
     return text + "." + turned_down_hint(ok, target_lufs)
@@ -153,7 +167,7 @@ def batch_summary(results: list["TrackResult"], target_lufs: float, dry_run: boo
 def turned_down_hint(results: list["TrackResult"], target_lufs: float) -> str:
     """Explain an album whose every track was turned down: the mixes were already louder than
     the target, so "mastered" sounds quieter than the originals, which surprises people."""
-    gains = [r.gain_db for r in results if math.isfinite(r.input_lufs)]
+    gains = [r.gain_db - r.adjustment.volume_db for r in results if math.isfinite(r.input_lufs)]
     if not gains or max(gains) >= -TURNED_DOWN_EACH_DB or sum(gains) / len(gains) > -TURNED_DOWN_AVERAGE_DB:
         return ""
     text = f" Your mixes were already louder than {target_lufs:g} LUFS, so every track was turned down."
@@ -163,3 +177,10 @@ def turned_down_hint(results: list["TrackResult"], target_lufs: float) -> str:
             f"Bandcamp, load the {LOUDER_PRESET_LUFS:g} LUFS preset (Edit › Presets) to keep them loud."
         )
     return text
+
+
+def adjustment_summary(changed: int, failed: list[tuple[str, str]]) -> str:
+    noun = "track" if changed == 1 else "tracks"
+    done = f"{changed} {noun} adjusted and saved again." if changed else ""
+    problems = [f"“{title}” keeps its previous version. {error}" for title, error in failed]
+    return " ".join(filter(None, (done, *problems)))

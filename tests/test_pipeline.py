@@ -26,6 +26,7 @@ from audio.analysis import (
 )
 from audio.batch import TrackJob, run_batch
 from audio.processing import (
+    TrackAdjustment,
     MasteringSettings,
     backward_mean,
     needs_dither,
@@ -239,7 +240,8 @@ def test_album_turned_down_is_explained():
     from audio.summary import batch_summary, turned_down_hint
 
     def results(*gains):
-        return [SimpleNamespace(gain_db=g, input_lufs=-14.0 - g, after=SimpleNamespace(lufs=-14.0), error="")
+        return [SimpleNamespace(gain_db=g, input_lufs=-14.0 - g, after=SimpleNamespace(lufs=-14.0), error="",
+                                adjustment=TrackAdjustment())
                 for g in gains]
 
     # Mixes already louder than the target (one only a little): the summary says why it got quieter.
@@ -252,3 +254,76 @@ def test_album_turned_down_is_explained():
     assert turned_down_hint(results(-2.0, -0.4), -14.0) == ""
     assert turned_down_hint(results(-0.6, -0.7), -14.0) == ""    # less than 1 dB on average
     assert batch_summary(results(-1.0, 3.0), -14.0, dry_run=True).endswith("target.")
+
+
+def test_reference_can_be_any_audio_file(album, tmp_path):
+    from audio.analysis import UnsupportedFileError, reference_profile
+    from audio.batch import reference_spectrum
+
+    rng = np.random.default_rng(2)
+    song = (rng.standard_normal((44100 * 4, 2)) * 0.1).clip(-1, 1)
+    flac = tmp_path / "Reference.flac"
+    sf.write(str(flac), song, 44100)
+    before = flac.read_bytes()
+    job = TrackJob(path=str(album[0]))
+    settings = MasteringSettings(output_dir=str(tmp_path / "out"), eq_match=True, eq_reference=str(flac), eq_strength=1.0)
+    np.testing.assert_allclose(reference_spectrum([job], settings).band_db, reference_profile(flac).band_db)
+    result, = run_batch([job], settings)
+    assert result.ok and result.eq_bands and not result.is_eq_reference
+    assert flac.read_bytes() == before                      # only read
+    assert [f.name for f in (tmp_path / "out").iterdir()] == [Path(result.output_path).name]
+
+    text = tmp_path / "notes.flac"
+    text.write_text("not audio")
+    silent = tmp_path / "silent.wav"
+    sf.write(str(silent), np.zeros((44100, 2)), 44100)
+    for bad in (text, silent, tmp_path / "missing.wav"):
+        with pytest.raises(UnsupportedFileError):
+            reference_profile(bad)
+
+
+def test_adjustment_changes_one_track_and_matches_its_preview(album, tmp_path):
+    from audio.batch import Recipe, render_adjusted
+    from audio.processing import dither_seed, needs_dither, quantize
+
+    settings = MasteringSettings(output_dir=str(tmp_path / "out"))
+    plain, = run_batch([TrackJob(path=str(album[0]))], settings)
+    adjustment = TrackAdjustment(volume_db=-2.0, bass_db=2.0, treble_db=-3.0)
+    job = TrackJob(path=str(album[0]), adjustment=adjustment)
+    result, = run_batch([job], settings)
+    assert result.after.lufs == pytest.approx(plain.after.lufs - 2.0, abs=0.15)
+    assert result.after.true_peak_db <= settings.ceiling_dbtp + 0.05
+    tilt = (result.spectrum_after.band_db - plain.spectrum_after.band_db)
+    assert tilt[0] - tilt[2] > 1.0 and tilt[-1] - tilt[2] < -1.5
+    assert "2 dB quieter" in result.description.headline
+    assert any("Treble -3.0 dB" in line for line in result.description.details)
+
+    # What is heard before applying is exactly what is saved.
+    heard, _silence = render_adjusted(Recipe(TrackJob(path=str(album[0])), settings), adjustment, lambda: False)
+    subtype = result.output_subtype
+    expected = quantize(heard, subtype, needs_dither(result.fmt.subtype, subtype), dither_seed(heard))
+    saved, _ = sf.read(result.output_path, dtype=str(expected.dtype), always_2d=True)
+    np.testing.assert_array_equal(saved, expected)
+
+
+def test_louder_adjustment_keeps_peaks_under_the_ceiling(album, tmp_path):
+    settings = MasteringSettings(output_dir=str(tmp_path))
+    result, = run_batch([TrackJob(path=str(album[1]), adjustment=TrackAdjustment(volume_db=3.0))], settings)
+    assert result.after.true_peak_db <= settings.ceiling_dbtp + 0.05
+
+
+def test_album_report_is_saved_beside_the_songs(album, tmp_path):
+    from audio.summary import batch_summary
+    from reports.report_export import ReportEntry, export_csv, report_name, save_album_report
+
+    settings = MasteringSettings(output_dir=str(tmp_path / "out"), album='What: "If"?')
+    result, = run_batch([TrackJob(path=str(album[0]), adjustment=TrackAdjustment(volume_db=-1.0))], settings)
+    assert batch_summary([result], settings.target_lufs, False).endswith("with your adjustment.")
+    entries = [ReportEntry(1, "Song", str(album[0]), result.fmt, result.before, result.clipping, result)]
+    for _ in range(2):                                      # the second one replaces the first
+        path, = save_album_report([str(tmp_path / "out")], entries, settings, "Done.")
+    assert Path(path).read_bytes().startswith(b"%PDF") and Path(path).name == "What_ _If__ - mastering report.pdf"
+    assert len(list((tmp_path / "out").glob("*"))) == 2 and not list((tmp_path / "out").glob(".*"))
+    assert report_name("") == "Album - mastering report.pdf"
+    export_csv(tmp_path / "report.csv", entries, settings)
+    assert "Volume -1.0 dB" in (tmp_path / "report.csv").read_text(encoding="utf-8-sig")

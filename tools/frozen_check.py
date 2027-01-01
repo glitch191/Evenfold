@@ -47,10 +47,10 @@ def main() -> int:
     temp = Path(tempfile.mkdtemp())
     theme.apply(app)
     print("theme + icon fonts: ok")
-    configure_pyqtgraph(False)
+    configure_pyqtgraph()
     settings = AppSettings(QSettings(str(temp / "s.ini"), QSettings.Format.IniFormat))
     settings.onboarding_done = True
-    window = MainWindow(settings, False)
+    window = MainWindow(settings)
     window.show()
     print("window: ok")
 

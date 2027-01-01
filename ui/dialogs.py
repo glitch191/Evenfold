@@ -30,7 +30,7 @@ from .widgets import button, label
 
 LIBRARIES = (
     ("PySide6", "Qt for Python: the interface"),
-    ("pyqtgraph", "fast, hardware-accelerated plots"),
+    ("pyqtgraph", "fast plots"),
     ("numpy", "sample processing"),
     ("scipy", "filters and oversampling"),
     ("soundfile", "reading and writing WAV files"),

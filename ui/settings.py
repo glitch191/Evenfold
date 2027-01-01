@@ -1,11 +1,10 @@
 """Persistent application settings (QSettings): display mode, window state,
-hardware acceleration, default mastering values, layout and panel visibility."""
+default mastering values, layout and panel visibility."""
 
 from __future__ import annotations
 
 from PySide6.QtCore import QByteArray, QSettings
 
-from audio.fixes import DEFAULT_STYLE, STYLES
 from audio.processing import DEFAULT_TARGET_LUFS, OUTPUT_SUBTYPE_CHOICES, TARGET_LUFS_RANGE
 
 from .theme import APP_NAME, ORG_NAME
@@ -46,14 +45,6 @@ class AppSettings:
     @onboarding_done.setter
     def onboarding_done(self, value: bool) -> None:
         self._q.setValue("ui/onboardingDone", bool(value))
-
-    @property
-    def hardware_acceleration(self) -> bool:
-        return bool(self._get("display/hardwareAcceleration", True, bool))
-
-    @hardware_acceleration.setter
-    def hardware_acceleration(self, value: bool) -> None:
-        self._q.setValue("display/hardwareAcceleration", bool(value))
 
     def panel_visible(self, mode: str, panel: str) -> bool:
         return bool(self._get(f"layout/{mode}/{panel}", DEFAULT_PANELS[mode][panel], bool))
@@ -111,13 +102,12 @@ class AppSettings:
         self._q.setValue("mastering/outputSubtype", value or "")
 
     @property
-    def music_style(self) -> str:
-        value = self._get("mastering/style", DEFAULT_STYLE, str)
-        return value if value in STYLES else DEFAULT_STYLE
+    def save_report(self) -> bool:
+        return bool(self._get("mastering/saveReport", True, bool))
 
-    @music_style.setter
-    def music_style(self, value: str) -> None:
-        self._q.setValue("mastering/style", value)
+    @save_report.setter
+    def save_report(self, value: bool) -> None:
+        self._q.setValue("mastering/saveReport", bool(value))
 
     @property
     def last_folder(self) -> str:

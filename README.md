@@ -45,7 +45,9 @@ processed, but nothing is saved.
 | **Original formats** | Each file keeps its own bit depth and sample rate (16/24/32-bit, 44.1 to 192 kHz), even when the album mixes them. |
 | **Honest warnings** | Files that are already clipped (distorted) are flagged, with an explanation of what that means. |
 | **Suggested fixes** *(you decide)* | Spots highs that are harsh, an unbalanced tone, a messy low end, a narrow stereo image, peaks that are hard to tame or a thin sound, and suggests a gentle correction. Listen to each one with and without the fix, at equal volume, then apply or ignore it. |
-| **Tone matching** *(optional)* | Gently nudges the bass/mids/treble of each song toward a reference track you pick. |
+| **Adjust by ear** *(after mastering)* | If a song still feels too loud, too dull or too thin next to the others, change its volume, bass or treble, listen, then apply. Only that song is made again, from your original. |
+| **Report** | A PDF with the measurements and changes of every song is saved with your mastered files (you can turn this off in the Settings menu). |
+| **Tone matching** *(optional)* | Gently nudges the bass/mids/treble of each song toward a reference track you pick: one of the album, or any finished song you like (WAV, FLAC, MP3), which is never changed or saved. |
 
 Everything is explained as you go: hover over any button or setting, or open
 **Help › Mastering Basics**.
@@ -81,9 +83,6 @@ Advanced mode.
 volume* turned on, both play at the same loudness. When mastering mainly changed
 the volume of a song, they then sound nearly identical, which is expected; the
 app tells you when that's the case. Turn the option off to hear the change.
-
-**The graphs flicker or stay black.** Turn off **Settings › Hardware
-Acceleration**; drawing then uses the processor instead of the graphics card.
 
 **How do I uninstall it?** Delete the `Evenfold` folder. The app also keeps its
 preferences in the registry (`HKEY_CURRENT_USER\Software\Evenfold`) and your
@@ -135,7 +134,7 @@ For every file, in parallel:
    widening above 300 Hz, gentle "glue" compression and light saturation.
 4. Optional tone matching: 5-band comparison with the reference track, gentle
    shelf/peak filters (±3 dB at most).
-5. Gain to the loudness target.
+5. Your bass and treble adjustments, if any, then gain to the loudness target (plus your volume adjustment).
 6. Look-ahead true-peak limiter (always after the gain), with a guaranteed
    ceiling; a little make-up gain is added when limiting pulls the loudness
    below the target.

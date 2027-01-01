@@ -90,13 +90,15 @@ TIPS: dict[str, tuple[str, str]] = {
     "eq_match": (
         "Tone matching (EQ)",
         "Gently adjusts the balance between bass, mids and treble of each track so it sounds "
-        "closer to a reference track you pick from the album. Corrections are small (3 dB at most) "
+        "closer to a reference track you pick. Corrections are small (3 dB at most) "
         "so every song keeps its own character.",
     ),
     "eq_reference": (
         "Reference track",
-        "The song whose tonal balance the others are nudged toward. Pick the one that sounds best "
-        "to you. The reference itself isn't changed.",
+        "The song whose tonal balance the others are nudged toward: a track of this album, or any "
+        "finished song you like (WAV, FLAC, MP3…). A song from outside the album is only listened "
+        "to: it's never changed, mastered or saved. While a reference is set, it replaces the "
+        "“Balance the tone” suggestion.",
     ),
     "eq_strength": (
         "Matching strength",
@@ -129,7 +131,7 @@ TIPS: dict[str, tuple[str, str]] = {
     "format": (
         "File format",
         "Bit depth and sample rate of the original file. The mastered file keeps exactly the same "
-        "format unless you choose a common bit depth in Advanced Settings.",
+        "format unless you choose a common bit depth in the Advanced mode settings.",
     ),
     "output_folder": (
         "Where mastered files go",
@@ -153,12 +155,6 @@ TIPS: dict[str, tuple[str, str]] = {
     "load_preset": ("Load Preset", "Applies settings saved earlier, or one of the built-in starting points."),
     "manage_presets": ("Manage Presets", "Rename or delete the presets you saved."),
     "builtin_preset": ("Built-in preset", "A ready-made starting point that comes with the app. It can't be renamed or deleted."),
-    "hardware_acceleration": (
-        "Hardware acceleration",
-        "Draws the waveform and analyzers with your graphics card (GPU), which keeps them smooth "
-        "at your screen's full refresh rate (120 Hz, 144 Hz and up) even on long files. Turn it off "
-        "if graphics flicker or look corrupted: drawing then uses the processor instead.",
-    ),
     "reset_settings": ("Reset to defaults", "Puts every mastering setting back to the recommended defaults."),
 
     # --- Suggested fixes --------------------------------------------------------------
@@ -168,20 +164,47 @@ TIPS: dict[str, tuple[str, str]] = {
         "polished. Nothing is applied unless you accept it, and your ears have the last word: use "
         "Listen to hear each fix before you decide.",
     ),
-    "music_style": (
-        "Music style",
-        "Each style has its own usual balance between bass, mids and highs, and its own stereo width. "
-        "The tone and width suggestions compare your track with the style chosen here. It's remembered for your next albums.",
-    ),
     "fix_listen": (
         "Listen",
         "Plays the track with only this fix, starting where it's easy to hear. Both versions play at "
         "equal volume, so you judge the sound and not the loudness. No file is saved.",
     ),
     "fix_compare": ("With or without the fix", "Switches instantly while the music keeps playing. Press A to switch without the mouse."),
+    "fix_details": ("Details", "Shows or hides what was found, what the fix does and the Listen button."),
     "fix_apply": ("Apply", "Uses this fix the next time you master this track. Your original file isn't changed."),
     "fix_ignore": ("Ignore", "Leaves this aspect of the track as it is."),
     "fix_undo": ("Undo", "Goes back to undecided: the fix isn't applied unless you accept it."),
+
+    # --- Adjustments after mastering ---------------------------------------------------
+    "adjust": (
+        "Adjust this track",
+        "Mastering gives every song the same measured loudness, but your ears have the last word: a "
+        "dense song can still feel louder than a sparse one. Change a song here, listen, then apply. "
+        "Only the songs you changed are made again, always from your originals, so quality is never lost.",
+    ),
+    "adjust_volume": (
+        "Volume",
+        "Makes this song quieter or louder than the album target. Peaks stay under the ceiling. If a "
+        "song stands out, turning it down usually sounds better than turning the others up.",
+    ),
+    "adjust_bass": ("Bass", "Turns the low end (below about 150 Hz) up or down. The song's overall loudness stays the same."),
+    "adjust_treble": ("Treble", "Turns the highs (above about 5 kHz) up or down. The song's overall loudness stays the same."),
+    "adjust_listen": (
+        "Listen",
+        "Plays the song with your changes. Nothing is saved. You can keep moving the sliders while it plays.",
+    ),
+    "adjust_compare": ("Current or adjusted", "Switches between the mastered file as it is now and your adjusted version."),
+    "adjust_apply": (
+        "Apply",
+        "Saves the changes: every song you adjusted replaces its file in the mastered folder. The other "
+        "songs and your originals aren't touched.",
+    ),
+    "adjust_reset": ("Reset", "Puts the sliders of this song back to zero. Click Apply to save it that way."),
+    "save_report": (
+        "Report in the mastered folder",
+        "Saves a PDF beside your mastered songs, with the measurements and what changed in each one. It's "
+        "replaced every time you master or adjust the album. Previews don't save anything.",
+    ),
 
     # --- Views ---------------------------------------------------------------------
     "waveform": (
@@ -220,7 +243,6 @@ TIPS: dict[str, tuple[str, str]] = {
         "Saves a summary of every track (loudness, gain, peaks, clipping, format) as a CSV "
         "spreadsheet or a PDF, for your records or for a distributor.",
     ),
-    "player": ("Player", "Listen to the original and the mastered version of the selected track."),
     "play": ("Play / Pause", "Plays the selected track (space bar)."),
     "stop": ("Stop", "Stops playback and goes back to the start."),
     "ab_toggle": (
@@ -324,8 +346,9 @@ BASICS: list[tuple[str, list[str]]] = [
     ("True peak and the limiter", [TIPS["ceiling"][1], TIPS["limiter"][1]]),
     ("Clipping", [TIPS["clipping"][1]]),
     ("Tone matching", [TIPS["eq_match"][1], TIPS["eq_reference"][1]]),
-    ("Suggested fixes", [TIPS["suggestions"][1], TIPS["music_style"][1], TIPS["fix_listen"][1]]),
+    ("Suggested fixes", [TIPS["suggestions"][1], TIPS["fix_listen"][1]]),
     ("Gaps between songs", [TIPS["even_spacing"][1], TIPS["gap"][1]]),
+    ("Adjusting a song by ear", [TIPS["adjust"][1], TIPS["adjust_volume"][1]]),
     ("Bit depth, sample rate and dithering", [
         "Bit depth sets how finely each sample's level is stored (16-bit for CD, 24-bit for studio "
         "work, 32-bit float for maximum headroom). " + TIPS["sample_rate"][1],
@@ -336,7 +359,6 @@ BASICS: list[tuple[str, list[str]]] = [
         "Listen on the speakers or headphones you know best, at a comfortable volume, and switch "
         "between Original and Mastered at the same point in the song."]),
     ("Presets", [TIPS["presets"][1]]),
-    ("Hardware acceleration", [TIPS["hardware_acceleration"][1]]),
 ]
 
 

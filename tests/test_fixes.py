@@ -46,9 +46,9 @@ def _band_noise(rng, seconds: float, lo: float, hi: float, level_db: float) -> n
     return x / np.sqrt(np.mean(x ** 2)) * 10 ** (level_db / 20)
 
 
-def _mix(highs_db: float, seconds: float = 12.0, burst: bool = False) -> np.ndarray:
+def _mix(highs_db: float, seconds: float = 12.0, burst: bool = False, seed: int = 3) -> np.ndarray:
     """Bass, mids and highs with controlled levels, as mono content in a stereo file."""
-    rng = np.random.default_rng(3)
+    rng = np.random.default_rng(seed)
     highs = _band_noise(rng, seconds, 5000, 9000, highs_db)
     if burst:
         highs[: highs.shape[0] // 2] *= 0.01
@@ -60,8 +60,8 @@ def _analyze(audio: np.ndarray):
     return analyze_audio(audio, SourceFormat("x.wav", SR, audio.shape[1], audio.shape[0], "FLOAT", "WAV"))
 
 
-def _kinds(audio: np.ndarray, style: str = "general") -> list[str]:
-    return [s.kind for s in suggest_fixes(_analyze(audio), style)]
+def _kinds(audio: np.ndarray) -> list[str]:
+    return [s.kind for s in suggest_fixes(_analyze(audio))]
 
 
 def _rms_db(x: np.ndarray) -> float:
@@ -97,7 +97,7 @@ def test_low_end_fix_centers_bass_and_removes_dc():
 
 
 def test_tone_moves_are_bounded_and_go_the_right_way():
-    bands = tone_bands(spectrum_profile(_mix(-14), SR), "electronic")
+    bands = tone_bands(spectrum_profile(_mix(-14), SR))
     assert bands and all(abs(b.gain_db) <= TONE_MAX_GAIN_DB for b in bands)
     assert next(b for b in bands if b.label == "Air").gain_db < 0
 
@@ -120,9 +120,9 @@ def test_every_layout_and_rate_is_accepted(channels, samplerate):
 
 
 def _stereo(side_db: float) -> np.ndarray:
-    """_mix with a side signal, side_db below the mid, in the mids and highs."""
+    """_mix with a side signal of the same balance, side_db below the mid, in the mids and highs."""
     mid = _mix(-30)
-    side = band_signal(np.random.default_rng(5).standard_normal((mid.shape[0], 1)), SR, 300, 10000)[:, 0]
+    side = band_signal(_mix(-30, seed=5)[:, :1], SR, 300, 10000)[:, 0]
     wanted = _rms_db(band_signal(mid[:, :1], SR, 300, 10000)) + side_db
     side *= 10 ** ((wanted - _rms_db(side)) / 20)
     return mid + np.stack([side, -side], axis=1)
@@ -200,7 +200,7 @@ def test_fixes_are_opt_in_and_reproducible(tmp_path: Path):
     sf.write(str(source), _mix(-20, 6.0), SR, subtype="PCM_24")
 
     def master(name: str, fixes: tuple[str, ...]):
-        settings = MasteringSettings(output_dir=str(tmp_path / name), style="electronic")
+        settings = MasteringSettings(output_dir=str(tmp_path / name))
         result, = run_batch([TrackJob(path=str(source), fixes=fixes)], settings)
         assert result.ok, result.error
         assert result.after.true_peak_db <= settings.ceiling_dbtp + 0.05

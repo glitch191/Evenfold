@@ -456,25 +456,19 @@ QFrame#Suggestion { border-radius: @radius_md; border: 1px solid @border; backgr
 QFrame#Suggestion[choice="accepted"] { background: @accent_faint; border-color: @accent_border; }
 QFrame#Suggestion QLabel { background: transparent; }
 QFrame#Suggestion QLabel#Chip { background: @neutral_soft; }
-QLabel#SuggestionTitle { font-size: @size_body; font-weight: 600; }
-
-QLabel#Reassurance { color: @text_faint; font-size: @size_small; }
-QLabel#BulletText { color: @text_muted; font-size: @size_body; }
-
-/* ----- Collapsible sections ---------------------------------------------------- */
-
-QToolButton#SectionToggle {
+QFrame#Suggestion > QWidget { background: transparent; }
+QToolButton#SuggestionTitle {
     background: transparent;
     border: none;
-    border-radius: @radius_md;
-    padding: 10px 8px;
+    padding: 4px 0;
     color: @text;
-    font-size: @size_heading;
+    font-size: @size_body;
     font-weight: 600;
     text-align: left;
 }
-QToolButton#SectionToggle:hover { background: @surface_hover; }
-QLabel#GroupTitle { font-size: @size_caption; font-weight: 700; color: @text_faint; padding-top: 8px; }
+
+QLabel#Reassurance { color: @text_faint; font-size: @size_small; }
+QLabel#BulletText { color: @text_muted; font-size: @size_body; }
 
 /* ----- Tables ----------------------------------------------------------------- */
 
